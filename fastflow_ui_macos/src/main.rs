@@ -10,6 +10,7 @@ mod render_panel;
 mod settings;
 mod settings_window;
 mod setup;
+mod still;
 mod track;
 mod tray_art;
 
@@ -485,6 +486,15 @@ impl App {
       },
       Request::List { limit } => Ok(Response {
         recordings: Some(paths::list_recordings(limit)),
+        ..Response::ok()
+      }),
+      Request::Shot {
+        app,
+        out,
+        size,
+        background,
+      } => still::take(&app, &out, size, background.as_deref()).map(|shot| Response {
+        shot: Some(shot),
         ..Response::ok()
       }),
     };

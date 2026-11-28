@@ -140,14 +140,14 @@ impl Shared {
 }
 
 /// Runs an API that reports through a completion block and waits for it.
-fn wait<T: Send + 'static>(start: impl FnOnce(mpsc::BoundedSyncSender<T>)) -> Result<T> {
+pub(crate) fn wait<T: Send + 'static>(start: impl FnOnce(mpsc::BoundedSyncSender<T>)) -> Result<T> {
   let (tx, rx) = mpsc::bounded(1);
   start(tx);
   rx.recv_timeout(CALLBACK_TIMEOUT)
     .map_err(|_| CaptureError::Exited("ScreenCaptureKit did not answer".into()))
 }
 
-fn error_text(e: *mut NSError) -> Option<String> {
+pub(crate) fn error_text(e: *mut NSError) -> Option<String> {
   // SAFETY: a non-null error from a completion block is a valid NSError for its duration.
   unsafe { e.as_ref() }.map(|e| e.localizedDescription().to_string())
 }
@@ -156,7 +156,7 @@ struct Content(Retained<SCShareableContent>);
 // SAFETY: SCShareableContent is an immutable snapshot.
 unsafe impl Send for Content {}
 
-fn shareable_content() -> Result<Retained<SCShareableContent>> {
+pub(crate) fn shareable_content() -> Result<Retained<SCShareableContent>> {
   let result = wait(|tx| {
     let tx = Mutex::new(tx);
     let block = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {

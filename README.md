@@ -53,6 +53,7 @@ An ad-hoc build needs the grants again after every rebuild; set `FASTFLOW_SIGN_I
 | Check what the camera saw | `fastflow render <dir> --boxes` |
 | Share a clip as an animated GIF or WebP | a GIF or WebP output in Compose…. From a script, `fastflow render <id> --slice 42-58 --format gif` |
 | Keep a recording's raw footage past 7 days | `fastflow pin <id>` |
+| Take an App Store screenshot of a window | `fastflow shot --app <name> --size 2880x1800 -o 1.png`. macOS 14 or later |
 
 Recordings live in `~/Movies/fastflow/<timestamp>/`. The app log is `~/Library/Logs/fastflow/fastflow.log`.
 

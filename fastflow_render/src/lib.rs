@@ -5,6 +5,7 @@ pub mod ffmpeg;
 pub mod focus;
 pub mod job;
 pub mod overlay;
+pub mod shot;
 pub mod synthetic;
 
 use std::fmt;

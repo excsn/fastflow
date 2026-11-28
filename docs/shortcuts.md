@@ -65,6 +65,7 @@ An output whose play list is empty plays the whole recording.
 | `fastflow diagram <id> [cols]` | print what pacing and the camera decided |
 | `fastflow proxy <id>` | rebuild the proxy |
 | `fastflow gif <id> [--from s] [--to s] [--speed x] [--fps n] [--width px] [--webp]` | export an animated GIF or WebP. `--source raw` or `preview` cuts from those instead of the render |
+| `fastflow shot --app <name> -o <file> [--size WxH] [--background #rrggbb]` | a PNG of the app's largest window, found by name or bundle id, with its shadow. `--size` places it on an opaque canvas of that many pixels, such as 2880x1800 for the Mac App Store. Needs macOS 14 |
 | `fastflow pin <id>` | keep raw footage past the 7-day sweep |
 | `fastflow unpin <id>` | let the sweep delete it again |
 | `fastflow resegment` | force a new segment on the current display, for testing |

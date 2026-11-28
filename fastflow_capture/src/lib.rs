@@ -1,6 +1,8 @@
 pub mod ffmpeg;
 #[cfg(target_os = "macos")]
 pub mod sck;
+#[cfg(target_os = "macos")]
+pub mod still;
 
 use std::fmt;
 use std::path::PathBuf;

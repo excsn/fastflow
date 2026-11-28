@@ -15,6 +15,10 @@ const USAGE: &str = "usage:
   fastflow list [n]                the newest n recordings, default 5
   fastflow render <id> [--output <name>]
                                    queue a render in the app, every output or one
+  fastflow shot --app <name> -o <file> [--size <w>x<h>] [--background #rrggbb]
+                                   a PNG of the app's largest window, by name or
+                                   bundle id. --size places it on an opaque canvas
+                                   of that many pixels, the App Store's shape
   fastflow pin <id>                keep its raw footage past the 7-day sweep
   fastflow unpin <id>
   fastflow render <dir> [options]  render here, without the app. Every output of
@@ -56,6 +60,11 @@ fn main() -> ExitCode {
     (Some("resegment"), []) => {
       ask(Request::Resegment).map(|r| println!("new segment in {}", id(&r)))
     }
+    (Some("shot"), rest) => parse_shot(rest).and_then(ask).map(|r| {
+      if let Some(shot) = r.shot {
+        println!("{} {}x{}", shot.path, shot.size[0], shot.size[1]);
+      }
+    }),
     (Some("gif"), [target, rest @ ..]) => gif(target, rest),
     (Some("diagram"), [target]) => diagram(target, 100),
     (Some("diagram"), [target, cols]) => cols
@@ -231,6 +240,34 @@ fn ask(request: Request) -> Result<Response, String> {
 
 fn id(r: &Response) -> &str {
   r.id.as_deref().unwrap_or("?")
+}
+
+fn parse_shot(rest: &[String]) -> Result<Request, String> {
+  let (mut app, mut out, mut size, mut background) = (None, None, None, None);
+  let mut it = rest.iter();
+  while let Some(flag) = it.next() {
+    let mut value = || it.next().ok_or_else(|| format!("{flag} needs a value"));
+    match flag.as_str() {
+      "--app" => app = Some(value()?.clone()),
+      "-o" => out = Some(value()?.clone()),
+      "--background" => background = Some(value()?.clone()),
+      "--size" => {
+        let text = value()?;
+        let parsed = text
+          .split_once('x')
+          .and_then(|(w, h)| Some([w.parse().ok()?, h.parse().ok()?]));
+        size = Some(parsed.ok_or_else(|| format!("--size {text} is not <w>x<h>"))?);
+      }
+      _ => return Err(USAGE.into()),
+    }
+  }
+  let out = std::path::absolute(out.ok_or("shot needs -o <file>")?).map_err(|e| e.to_string())?;
+  Ok(Request::Shot {
+    app: app.ok_or("shot needs --app <name>")?,
+    out: out.display().to_string(),
+    size,
+    background,
+  })
 }
 
 fn parse_limit(rest: &[String]) -> Result<usize, String> {
@@ -451,4 +488,43 @@ fn render(job: &RenderJob) -> Result<(), String> {
     report.seconds
   );
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::Path;
+
+  use super::*;
+
+  fn args(text: &str) -> Vec<String> {
+    text.split_whitespace().map(String::from).collect()
+  }
+
+  #[test]
+  fn a_shot_names_the_app_and_an_absolute_file() {
+    let r = parse_shot(&args(
+      "--app Pymizer -o shots/1.png --size 2880x1800 --background #ffffff",
+    ))
+    .unwrap();
+    let Request::Shot {
+      app,
+      out,
+      size,
+      background,
+    } = r
+    else {
+      panic!("{r:?}")
+    };
+    assert_eq!(
+      (app.as_str(), size, background.as_deref()),
+      ("Pymizer", Some([2880, 1800]), Some("#ffffff"))
+    );
+    assert!(
+      Path::new(&out).is_absolute() && out.ends_with("shots/1.png"),
+      "{out}"
+    );
+    assert!(parse_shot(&args("-o a.png")).is_err(), "--app is needed");
+    assert!(parse_shot(&args("--app Pymizer")).is_err(), "-o is needed");
+    assert!(parse_shot(&args("--app Pymizer -o a.png --size 2880")).is_err());
+  }
 }

@@ -22,6 +22,24 @@ pub enum Request {
   /// Start a new segment on the current display through the same overlapping switch a display
   /// change uses. For testing segmented recordings on one display.
   Resegment,
+  /// Write a PNG of the largest on-screen window of `app`, an application name or bundle identifier, to `out`, an
+  /// absolute path. With `size` the window is placed on an opaque canvas of that many pixels, filled with
+  /// `background` as `#rrggbb`. Without it the window is written as it is, its shadow and corners transparent.
+  Shot {
+    app: String,
+    out: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<String>,
+  },
+}
+
+/// What a shot wrote.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shot {
+  pub path: String,
+  pub size: [u32; 2],
 }
 
 fn default_limit() -> usize {
@@ -39,6 +57,8 @@ pub struct Response {
   pub status: Option<Status>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub recordings: Option<Vec<RecordingEntry>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub shot: Option<Shot>,
 }
 
 impl Response {
@@ -167,6 +187,19 @@ mod tests {
         output: Some("demo".into()),
       }
     );
+    let r: Request = serde_json::from_str(
+      r#"{"cmd":"shot","app":"Pymizer","out":"/tmp/a.png","size":[2880,1800]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+      r,
+      Request::Shot {
+        app: "Pymizer".into(),
+        out: "/tmp/a.png".into(),
+        size: Some([2880, 1800]),
+        background: None,
+      }
+    );
     let r: Request = serde_json::from_str(r#"{"cmd":"list"}"#).unwrap();
     assert_eq!(r, Request::List { limit: 5 });
     assert_eq!(
@@ -179,5 +212,16 @@ mod tests {
   fn responses_omit_absent_fields() {
     let line = serde_json::to_string(&Response::with_id("x")).unwrap();
     assert_eq!(line, r#"{"ok":true,"id":"x"}"#);
+    let shot = Response {
+      shot: Some(Shot {
+        path: "/tmp/a.png".into(),
+        size: [2880, 1800],
+      }),
+      ..Response::ok()
+    };
+    assert_eq!(
+      serde_json::to_string(&shot).unwrap(),
+      r#"{"ok":true,"shot":{"path":"/tmp/a.png","size":[2880,1800]}}"#
+    );
   }
 }
