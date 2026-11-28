@@ -1,8 +1,5 @@
 name = "fastflow"
 version_package = "fastflow_ui_macos"
-repo = "excsn/fastflow"
-tap = "excsn/homebrew-tap"
-cask = "packaging/fastflow.rb"
 
 [bundle]
 name = "fastflow.app"
@@ -18,3 +15,8 @@ name = "fastflow-app"
 package = "fastflow_cli"
 name = "fastflow"
 identifier = "com.excsn.mac.fastflow.cli"
+
+[homebrew]
+repo = "excsn/fastflow"
+tap = "excsn/homebrew-tap"
+cask = "packaging/fastflow.rb"
