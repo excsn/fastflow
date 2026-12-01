@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::timeline::Timeline;
 
 pub const IMPLICIT_OUTPUT: &str = "render";
-/// The slice earlier files used for the whole recording. `migrate` removes it.
+/// The slice earlier files kept for the whole recording. `migrate` renames it.
 const LEGACY_WHOLE: &str = "all";
 
 /// Window edges are sums of floats, so a frame time equal to an edge may land a hair short.
@@ -106,9 +106,9 @@ pub struct Slices {
 }
 
 impl Slices {
-  /// No slices and one mp4 output of the whole recording named `render`.
-  pub fn implicit() -> Slices {
-    Slices {
+  /// `slice-1` covering the whole recording and one mp4 output named `render` that plays it.
+  pub fn implicit(duration: f64) -> Slices {
+    let mut s = Slices {
       slices: BTreeMap::new(),
       outputs: vec![Output {
         name: IMPLICIT_OUTPUT.into(),
@@ -120,7 +120,17 @@ impl Slices {
         quality: None,
         dissolve_ms: 0,
       }],
-    }
+    };
+    s.migrate(duration);
+    s
+  }
+
+  /// `slice-1`, `slice-2` and so on, the first no slice has.
+  pub fn new_slice_name(&self) -> String {
+    (1..)
+      .map(|n| format!("slice-{n}"))
+      .find(|n| !self.slices.contains_key(n))
+      .expect("an unused name exists")
   }
 
   /// Checks names and ranges against a recording `duration` source seconds long.
@@ -186,20 +196,42 @@ impl Slices {
     }
   }
 
-  /// Rewrites a file from before outputs could play the whole recording: drops the slice
-  /// named `all` when it covers the recording and drops repeated names from each output.
-  /// Returns whether anything changed.
+  /// Brings an older file up to date. A file with no slices gains a slice covering the whole
+  /// recording and every output whose list is empty plays it. An `all` slice covering the
+  /// whole recording becomes an ordinary numbered slice. Repeated names are dropped from each
+  /// output. Returns whether anything changed.
   pub fn migrate(&mut self, duration: f64) -> bool {
-    let whole =
+    let mut changed = false;
+    let legacy =
       (self.slices.get(LEGACY_WHOLE)).is_some_and(|s| s.from <= 1e-3 && s.to >= duration - 1e-3);
-    if whole {
-      self.slices.remove(LEGACY_WHOLE);
+    if legacy && let Some(whole) = self.slices.remove(LEGACY_WHOLE) {
+      let name = self.new_slice_name();
+      self.slices.insert(name.clone(), whole);
+      for n in self.outputs.iter_mut().flat_map(|o| o.slices.iter_mut()) {
+        if n == LEGACY_WHOLE {
+          *n = name.clone();
+        }
+      }
+      changed = true;
     }
-    let mut changed = whole;
+    if self.slices.is_empty() && duration > 0.0 {
+      let name = self.new_slice_name();
+      self.slices.insert(
+        name.clone(),
+        Slice {
+          from: 0.0,
+          to: duration,
+        },
+      );
+      for o in self.outputs.iter_mut().filter(|o| o.slices.is_empty()) {
+        o.slices.push(name.clone());
+      }
+      changed = true;
+    }
     for o in &mut self.outputs {
       let mut kept: Vec<String> = Vec::with_capacity(o.slices.len());
       for n in &o.slices {
-        if !(whole && n == LEGACY_WHOLE) && !kept.contains(n) {
+        if !kept.contains(n) {
           kept.push(n.clone());
         }
       }
@@ -275,7 +307,7 @@ impl Projection {
   pub fn new(timeline: &Timeline, ranges: &[Range<f64>], dissolve: f64) -> Projection {
     let mut windows: Vec<Window> = Vec::with_capacity(ranges.len());
     for r in ranges {
-      let full = timeline.out_time_at(r.start)..timeline.out_time_at(r.end);
+      let full = timeline.out_time_at(r.start)..timeline.out_end_at(r.end);
       if full.end - full.start <= 1e-9 {
         continue;
       }
@@ -383,14 +415,47 @@ mod tests {
   }
 
   #[test]
-  fn implicit_is_render_mp4_of_the_whole_recording_with_no_slices() {
-    let s = Slices::implicit();
-    assert!(s.slices.is_empty());
+  fn a_recording_starts_with_slice_1_covering_it_all_and_render_plays_it() {
+    let s = Slices::implicit(42.0);
+    assert_eq!(
+      s.slices.clone().into_iter().collect::<Vec<_>>(),
+      vec![(
+        "slice-1".to_owned(),
+        Slice {
+          from: 0.0,
+          to: 42.0
+        }
+      )]
+    );
     assert_eq!(s.outputs.len(), 1);
     let out = &s.outputs[0];
     assert_eq!(out.file_name(), "render.mp4");
-    assert_eq!(s.ranges(out), None);
+    assert_eq!(out.slices, vec!["slice-1"]);
+    assert_eq!(s.ranges(out), Some(vec![0.0..42.0]));
     assert!(s.validate(42.0).is_ok());
+  }
+
+  #[test]
+  fn the_first_slice_plays_the_whole_output() {
+    let t = Timeline::build(&[9.9], 10.0, &PacingConfig::default());
+    let s = Slices::implicit(10.0);
+    let p = s.projection(&t, &s.outputs[0]);
+    assert!(
+      (p.duration() - t.out_duration()).abs() < 1e-9,
+      "{}",
+      p.duration()
+    );
+  }
+
+  #[test]
+  fn a_new_slice_takes_the_first_free_number() {
+    let mut s = Slices::implicit(42.0);
+    assert_eq!(s.new_slice_name(), "slice-2");
+    s.slices
+      .insert("slice-3".into(), Slice { from: 1.0, to: 2.0 });
+    assert_eq!(s.new_slice_name(), "slice-2");
+    s.slices.remove("slice-1");
+    assert_eq!(s.new_slice_name(), "slice-1");
   }
 
   fn placed(list: &[&str], name: &str, at: usize) -> Vec<String> {
@@ -454,40 +519,84 @@ mod tests {
     assert!(s.validate(60.0).unwrap_err().contains("\"b\" twice"));
   }
 
-  #[test]
-  fn migration_drops_the_whole_recording_slice_and_repeats() {
-    let mut s = demo();
-    s.slices.insert(
-      LEGACY_WHOLE.into(),
-      Slice {
-        from: 0.0,
-        to: 60.0,
-      },
-    );
-    s.outputs[0].slices = ["all", "b", "all", "b", "a"].map(String::from).to_vec();
-    s.outputs.push(Output {
-      name: "render".into(),
+  fn output(name: &str, slices: &[&str]) -> Output {
+    Output {
+      name: name.into(),
       format: Format::Mp4,
-      slices: vec!["all".into(), "all".into()],
+      slices: slices.iter().map(|s| s.to_string()).collect(),
       width: None,
       fps: None,
       colors: None,
       quality: None,
       dissolve_ms: 0,
-    });
+    }
+  }
+
+  #[test]
+  fn migration_gives_a_file_without_slices_slice_1_covering_it_all() {
+    let mut s = Slices {
+      slices: BTreeMap::new(),
+      outputs: vec![output("render", &[]), output("clip", &[])],
+    };
     assert!(s.migrate(60.0));
-    assert!(!s.slices.contains_key(LEGACY_WHOLE));
-    assert_eq!(s.outputs[0].slices, vec!["b", "a"]);
-    assert!(s.outputs[1].slices.is_empty());
+    assert_eq!(
+      s.slices.clone().into_iter().collect::<Vec<_>>(),
+      vec![(
+        "slice-1".to_owned(),
+        Slice {
+          from: 0.0,
+          to: 60.0
+        }
+      )]
+    );
+    assert_eq!(s.outputs[0].slices, vec!["slice-1"]);
+    assert_eq!(s.outputs[1].slices, vec!["slice-1"]);
     assert!(s.validate(60.0).is_ok());
     assert!(!s.migrate(60.0));
   }
 
   #[test]
+  fn migration_renames_a_whole_recording_all_to_the_first_free_slice_and_drops_repeats() {
+    let mut s = demo();
+    s.slices.insert(
+      "all".into(),
+      Slice {
+        from: 0.0,
+        to: 60.0,
+      },
+    );
+    s.slices
+      .insert("slice-1".into(), Slice { from: 7.0, to: 9.0 });
+    s.outputs[0].slices = ["all", "b", "all", "b", "a"].map(String::from).to_vec();
+    s.outputs.push(output("render", &["all", "all", "slice-1"]));
+    assert!(s.migrate(60.0));
+    assert!(!s.slices.contains_key("all"));
+    assert_eq!(
+      s.slices.get("slice-2"),
+      Some(&Slice {
+        from: 0.0,
+        to: 60.0
+      })
+    );
+    assert_eq!(s.slices.get("slice-1"), Some(&Slice { from: 7.0, to: 9.0 }));
+    assert_eq!(s.outputs[0].slices, vec!["slice-2", "b", "a"]);
+    assert_eq!(s.outputs[1].slices, vec!["slice-2", "slice-1"]);
+    assert!(s.validate(60.0).is_ok());
+    assert!(!s.migrate(60.0));
+  }
+
+  #[test]
+  fn migration_leaves_an_empty_play_list_alone_when_the_file_has_slices() {
+    let mut s = demo();
+    s.outputs.push(output("render", &[]));
+    assert!(!s.migrate(60.0));
+    assert!(s.outputs[1].slices.is_empty());
+  }
+
+  #[test]
   fn migration_keeps_a_slice_named_all_that_is_only_part_of_the_recording() {
     let mut s = demo();
-    s.slices
-      .insert(LEGACY_WHOLE.into(), Slice { from: 5.0, to: 9.0 });
+    s.slices.insert("all".into(), Slice { from: 5.0, to: 9.0 });
     s.outputs[0].slices = vec!["all".into(), "a".into()];
     assert!(!s.migrate(60.0));
     assert_eq!(s.outputs[0].slices, vec!["all", "a"]);

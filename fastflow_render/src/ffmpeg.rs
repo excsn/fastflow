@@ -1,7 +1,10 @@
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::Duration;
 
+use fastflow_core::cancel::Cancel;
 use fastflow_core::recording::SegmentInfo;
 
 use crate::{Frame, FrameSink, FrameSource, RenderError, Result};
@@ -156,9 +159,33 @@ impl Drop for FfmpegSource {
   }
 }
 
+/// How often a child that reports no progress is checked for a cancel.
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+/// Waits for `child` to exit. Kills it once `cancel` is set.
+pub(crate) fn wait_unless_cancelled(child: &mut Child, cancel: &Cancel) -> Result<ExitStatus> {
+  loop {
+    if let Some(status) = child.try_wait()? {
+      return Ok(status);
+    }
+    if cancel.is_cancelled() {
+      let _ = child.kill();
+      let _ = child.wait();
+      return Err(RenderError::Cancelled);
+    }
+    thread::sleep(CANCEL_POLL);
+  }
+}
+
 /// Scales a raw segment down for fast previews. Keyframes every second keep seeking cheap.
-pub fn transcode_proxy(src: &Path, out: &Path, (w, h): (u32, u32), fps: u32) -> Result<()> {
-  let status = Command::new(locate()?)
+pub fn transcode_proxy(
+  src: &Path,
+  out: &Path,
+  (w, h): (u32, u32),
+  fps: u32,
+  cancel: &Cancel,
+) -> Result<()> {
+  let mut child = Command::new(locate()?)
     .args(["-v", "error", "-y", "-hwaccel", "videotoolbox", "-i"])
     .arg(src)
     .args(["-vf", &format!("scale={w}:{h},fps={fps}")])
@@ -173,7 +200,8 @@ pub fn transcode_proxy(src: &Path, out: &Path, (w, h): (u32, u32), fps: u32) -> 
     .args(["-force_key_frames", "expr:gte(t,n_forced*1)"])
     .arg(out)
     .stdin(Stdio::null())
-    .status()?;
+    .spawn()?;
+  let status = wait_unless_cancelled(&mut child, cancel)?;
   if status.success() {
     Ok(())
   } else {

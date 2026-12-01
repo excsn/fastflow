@@ -28,6 +28,8 @@ Markers are stored in the recording's `input.jsonl`, so they apply again on ever
 
 ## Compose… slice track
 
+A recording starts with `slice-1` covering the whole recording. `render` plays it. Drag its edges to change its range. The track always keeps an empty lane below the slices for adding `slice-2` and the rest.
+
 | on the track | does |
 |---|---|
 | drag across empty track | make a new slice |
@@ -40,6 +42,8 @@ Markers are stored in the recording's `input.jsonl`, so they apply again on ever
 
 A number after a slice's name is its place in the chosen output. Slices that output does not play are dimmed.
 
+The bar under the player shows how far playback is through the selected slice, the whole recording or the output being played. Drag it to move the player.
+
 | in the lists | does |
 |---|---|
 | double-click a name in Slices | rename the slice |
@@ -48,14 +52,16 @@ A number after a slice's name is its place in the chosen output. Slices that out
 | drag a row within the play list | change the playing order |
 | Delete in the play list | take the slice out of the chosen output |
 
-An output whose play list is empty plays the whole recording.
+An output whose play list is empty plays the whole recording. A file with no slices at all gets `slice-1` covering the whole recording when it is opened. Its empty outputs then play it.
 
 ## Command line
 
 | command | does |
 |---|---|
-| `fastflow start`, `fastflow stop` | start or stop recording. Stop prepares the preview and opens Compose… |
+| `fastflow start`, `fastflow stop` | start or stop recording. Stop opens Compose… and prepares the preview |
 | `fastflow status` | what is recording, rendering and queued |
+| `fastflow cancel [<id> [--output <name>]]` | cancel queued and running jobs in the app: every job, one recording's or one output's render |
+| `fastflow mcp` | run an MCP server over stdin and stdout, for AI agents. See below |
 | `fastflow list [n]` | the newest recordings |
 | `fastflow render <id> [--output <name>]` | queue a render in the app: every output or the one named |
 | `fastflow render <dir> [--output <name>] [-o out] [--boxes]` | render locally without the app |
@@ -69,3 +75,30 @@ An output whose play list is empty plays the whole recording.
 | `fastflow pin <id>` | keep raw footage past the 7-day sweep |
 | `fastflow unpin <id>` | let the sweep delete it again |
 | `fastflow resegment` | force a new segment on the current display, for testing |
+
+## Render queue
+
+The app runs one job at a time. A job either prepares a recording's preview or renders its outputs. Preparing goes ahead of queued renders.
+
+The menu bar's Render Queue submenu lists the running job and the queued ones. Choosing a row stops or removes that job and Cancel All clears the queue. The render panel's Cancel button stops the render it shows. A cancelled render leaves no output file behind.
+
+## MCP server
+
+`fastflow mcp` serves fastflow to an AI agent over the Model Context Protocol. Register it with the agent's client, for example in Claude Code:
+
+```sh
+claude mcp add fastflow -- fastflow mcp
+```
+
+| tool | does |
+|---|---|
+| `start_recording`, `stop_recording` | start or stop recording |
+| `status` | what is recording, the running job and its progress, the queue and the last finished job |
+| `list_recordings` | the newest recordings |
+| `render` | queue a render of every output or the one named |
+| `cancel` | cancel every job, one recording's or one output's render |
+| `diagram` | what pacing and the camera decided, on the source-seconds axis |
+| `get_slices`, `set_slices` | read or replace a recording's slices and outputs as JSON. `set_slices` validates them first |
+| `screenshot_window` | a PNG of an app's largest window, as `fastflow shot` |
+
+Recording, rendering, cancelling and screenshots need the app running. Diagrams and slices work without it. Compose… keeps its own copy of the slices it shows, so close it on a recording before an agent changes that recording's slices.

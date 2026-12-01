@@ -43,6 +43,8 @@ An ad-hoc build needs the grants again after every rebuild; set `FASTFLOW_SIGN_I
 |---|---|
 | Record | the menu bar item, ⌃⌥⌘R or `fastflow start` / `fastflow stop` |
 | Get the finished video | Compose… opens when a recording stops. Press Render for `render.mp4`. Nothing renders by itself |
+| Stop a render | Cancel on the render panel, the Render Queue menu or `fastflow cancel <id>` |
+| Drive fastflow from an AI agent | `fastflow mcp`, an MCP server. See [docs/shortcuts.md](docs/shortcuts.md) |
 | Show only some parts, in any order | add slices in Compose… and list them in an output. They live in the recording's `slices.toml` |
 | Keep a slow stretch at full speed | ⌃⌥⌘K at its start and end while recording |
 | Skip quickly past a detour | ⌃⌥⌘X at its start and end while recording |

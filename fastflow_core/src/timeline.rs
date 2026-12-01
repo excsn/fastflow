@@ -257,6 +257,15 @@ impl Timeline {
     }
   }
 
+  /// Where a range ending at `src_t` ends in the output. The same as `out_time_at` except at
+  /// the recording's end, where it takes the holds after the last source moment.
+  pub fn out_end_at(&self, src_t: f64) -> f64 {
+    match self.spans.last() {
+      Some(last) if src_t >= last.src.end => self.out_duration(),
+      _ => self.out_time_at(src_t),
+    }
+  }
+
   /// The inverse of `src_time_at`. A source time inside a hold maps to the hold's start, so the
   /// first output moment that shows it.
   pub fn out_time_at(&self, src_t: f64) -> f64 {
@@ -386,6 +395,15 @@ mod tests {
     let halfway = t.src_time_at(start + span.out / 2.0) - span.src.start;
     // out * (from * u + (to - from) * (u^3 - u^4 / 2)) at u = 1/2
     assert!((halfway - 0.5 * (0.5 + 2.0 * (0.125 - 0.03125))).abs() < 1e-9);
+  }
+
+  #[test]
+  fn a_range_ending_at_the_recording_end_takes_the_final_hold() {
+    let t = Timeline::build(&[9.9], 10.0, &cfg());
+    assert_eq!(t.spans().last().unwrap().kind, SpanKind::Hold);
+    assert!(t.out_time_at(10.0) < t.out_duration());
+    assert_eq!(t.out_end_at(10.0), t.out_duration());
+    assert_eq!(t.out_end_at(5.0), t.out_time_at(5.0));
   }
 
   #[test]

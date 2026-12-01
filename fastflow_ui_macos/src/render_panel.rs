@@ -1,5 +1,6 @@
 //! A small panel in the top right corner that follows the render queue: the recording being
-//! rendered, its progress, the time left and how many renders wait behind it.
+//! rendered, its progress, the time left, how many renders wait behind it and a button that
+//! cancels it.
 //!
 //! It never takes focus and is kept out of screen recordings. Closing it hides it until the next
 //! render starts.
@@ -34,20 +35,31 @@ define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "FastflowRenderPanelTarget"]
-    #[ivars = Cell<bool>]
+    #[ivars = Clicks]
     pub struct PanelTarget;
 
     impl PanelTarget {
         #[unsafe(method(open:))]
         fn open(&self, _sender: Option<&AnyObject>) {
-            self.ivars().set(true);
+            self.ivars().open.set(true);
+        }
+
+        #[unsafe(method(cancel:))]
+        fn cancel(&self, _sender: Option<&AnyObject>) {
+            self.ivars().cancel.set(true);
         }
     }
 );
 
+#[derive(Default)]
+pub struct Clicks {
+  open: Cell<bool>,
+  cancel: Cell<bool>,
+}
+
 impl PanelTarget {
   fn new(mtm: MainThreadMarker) -> Retained<Self> {
-    let this = Self::alloc(mtm).set_ivars(Cell::new(false));
+    let this = Self::alloc(mtm).set_ivars(Clicks::default());
     unsafe { msg_send![super(this), init] }
   }
 }
@@ -64,6 +76,7 @@ pub struct RenderPanel {
   bar: Retained<NSProgressIndicator>,
   detail: Retained<NSTextField>,
   button: Retained<NSButton>,
+  cancel: Retained<NSButton>,
   target: Retained<PanelTarget>,
   showing: Showing,
 }
@@ -115,7 +128,7 @@ impl RenderPanel {
     detail.setTextColor(Some(&NSColor::secondaryLabelColor()));
     detail.setFrame(NSRect::new(
       NSPoint::new(16.0, 12.0),
-      NSSize::new(SIZE.0 - 150.0, 18.0),
+      NSSize::new(SIZE.0 - 232.0, 18.0),
     ));
     let button = unsafe {
       NSButton::buttonWithTitle_target_action(
@@ -129,10 +142,23 @@ impl RenderPanel {
       NSPoint::new(SIZE.0 - 126.0, 6.0),
       NSSize::new(112.0, 28.0),
     ));
+    let cancel = unsafe {
+      NSButton::buttonWithTitle_target_action(
+        &NSString::from_str("Cancel"),
+        Some(&target),
+        Some(sel!(cancel:)),
+        mtm,
+      )
+    };
+    cancel.setFrame(NSRect::new(
+      NSPoint::new(SIZE.0 - 212.0, 6.0),
+      NSSize::new(84.0, 28.0),
+    ));
     if let Some(content) = panel.contentView() {
       content.addSubview(&title);
       content.addSubview(&bar);
       content.addSubview(&detail);
+      content.addSubview(&cancel);
       content.addSubview(&button);
     }
 
@@ -142,16 +168,22 @@ impl RenderPanel {
       bar,
       detail,
       button,
+      cancel,
       target,
       showing: Showing::Nothing,
     }
   }
 
-  /// Call on every tick while the app runs.
-  pub fn update(&mut self, s: &QueueStatus, mtm: MainThreadMarker) {
-    if self.target.ivars().take() {
+  /// Call on every tick while the app runs. Returns the render to cancel when Cancel was
+  /// pressed.
+  pub fn update(&mut self, s: &QueueStatus, mtm: MainThreadMarker) -> Option<Job> {
+    if self.target.ivars().open.take() {
       self.open();
     }
+    let cancel = match (&self.showing, self.target.ivars().cancel.take()) {
+      (Showing::Rendering { job, .. }, true) => Some(job.clone()),
+      _ => None,
+    };
     let now = Instant::now();
     let rendering = s.rendering.as_ref().filter(|r| r.job.task == Task::Render);
     if let Some(r) = rendering {
@@ -184,6 +216,7 @@ impl RenderPanel {
     {
       self.hide();
     }
+    cancel
   }
 
   fn current_id(&self) -> Option<String> {
@@ -219,9 +252,17 @@ impl RenderPanel {
     }
     self.set(&self.detail, &parts.join(" · "));
     self.button.setTitle(&NSString::from_str("Open Folder"));
+    self.cancel.setHidden(false);
   }
 
   fn show_done(&self, f: &Finished) {
+    self.cancel.setHidden(true);
+    if f.cancelled {
+      self.set(&self.title, &format!("Cancelled {}", f.job.label()));
+      self.set(&self.detail, "");
+      self.button.setTitle(&NSString::from_str("Open Folder"));
+      return;
+    }
     match &f.result {
       Ok(_) => {
         self.set(&self.title, &format!("Rendered {}", f.job.label()));

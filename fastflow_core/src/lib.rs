@@ -1,4 +1,5 @@
 pub mod camera;
+pub mod cancel;
 pub mod config;
 pub mod diagram;
 pub mod geom;

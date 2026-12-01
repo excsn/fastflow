@@ -4,6 +4,8 @@ mod compose_window;
 mod list_table;
 mod notify;
 mod overlay;
+mod pacer;
+mod playhead;
 mod recorder;
 mod recovery;
 mod render_panel;
@@ -14,16 +16,18 @@ mod still;
 mod track;
 mod tray_art;
 
+use std::cell::RefCell;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use applog::log;
+use fastflow_core::cancel::Cancel;
 use fastflow_core::config::OnStop;
 use fastflow_core::recording::InputKind;
 use fastflow_daemon::paths;
 use fastflow_daemon::protocol::{Finished, Job, Request, Response, Status, Task};
-use fastflow_daemon::queue::RenderQueue;
+use fastflow_daemon::queue::{QueueStatus, RenderQueue};
 use fastflow_daemon::retention;
 use fastflow_daemon::server::{self, Handler};
 use fastflow_desktop::permissions::{self, Grant, Permission};
@@ -128,12 +132,22 @@ struct PermissionRow {
   grant: Option<Grant>,
 }
 
+/// A row of the Render Queue submenu. `job` is the one it cancels. `None` cancels every job.
+struct QueueRow {
+  item: MenuItem,
+  job: Option<Job>,
+}
+
 struct Tray {
   icon: TrayIcon,
   glyphs: tray_art::Glyphs,
   shown: std::cell::Cell<tray_art::State>,
   record: MenuItem,
   render_state: MenuItem,
+  queue: Submenu,
+  queue_rows: RefCell<Vec<QueueRow>>,
+  /// The running job and the queued jobs the submenu was built for.
+  queue_shown: RefCell<Option<(Option<Job>, Vec<Job>)>>,
   last: Submenu,
   last_folder: MenuItem,
   last_render: MenuItem,
@@ -147,6 +161,7 @@ struct Tray {
 
 struct App {
   proxy: EventLoopProxy<UserEvent>,
+  pacer: pacer::Pacer,
   tray: Option<Tray>,
   setup: Option<SetupWindow>,
   recorder: Option<Recorder>,
@@ -156,8 +171,8 @@ struct App {
   hotkeys: Option<Hotkeys>,
   overlay: Option<overlay::Overlay>,
   compose: Option<compose_window::ComposeWindow>,
-  /// A recording whose composition window opens once its preview is ready.
-  open_when_prepared: Option<(String, OnStop)>,
+  /// A recording whose "Preview ready" notification is posted once its preview is ready.
+  notify_when_prepared: Option<String>,
   settings: Option<settings_window::SettingsWindow>,
   panel: Option<render_panel::RenderPanel>,
   /// The newest recording that is not still recording.
@@ -178,6 +193,7 @@ impl App {
       .collect();
     let record = MenuItem::new("Start Recording  ⌃⌥⌘R", true, None);
     let render_state = MenuItem::new("No renders yet", false, None);
+    let queue = Submenu::new("Render Queue", false);
     let last = Submenu::new("Last Recording", false);
     let last_folder = MenuItem::new("Open Folder", true, None);
     let last_render = MenuItem::new("Play Render", false, None);
@@ -194,6 +210,7 @@ impl App {
     menu.append(&PredefinedMenuItem::separator()).unwrap();
     menu.append(&record).unwrap();
     menu.append(&render_state).unwrap();
+    menu.append(&queue).unwrap();
     menu.append(&last).unwrap();
     menu.append(&compose).unwrap();
     menu.append(&settings).unwrap();
@@ -219,6 +236,9 @@ impl App {
       shown: std::cell::Cell::new(tray_art::State::Idle),
       record,
       render_state,
+      queue,
+      queue_rows: RefCell::new(Vec::new()),
+      queue_shown: RefCell::new(None),
       last,
       last_folder,
       last_render,
@@ -300,50 +320,54 @@ impl App {
   }
 
   fn start_daemon(&mut self) {
-    let runner = Box::new(|work: &Job, progress: &mut dyn FnMut(f64)| {
-      let id = &work.id;
-      let dir = paths::recordings().join(id);
-      let done = |d: u64, t: u64| d as f64 / t.max(1) as f64;
-      if work.task == Task::Prepare {
-        log(format!("prepare {id} started"));
-        let out = job::prepare(
-          &dir,
-          &mut |line| log(format!("prepare {id}: {line}")),
-          &mut |d, t| progress(done(d, t)),
-        )?;
-        return Ok(out.to_string_lossy().into_owned());
-      }
-      let jobs: Vec<RenderJob> = match &work.output {
-        Some(name) => vec![job::output_job(&dir, name)?],
-        None => {
-          let slices = job::load_slices(&dir)?;
-          slices
-            .outputs
-            .iter()
-            .map(|o| RenderJob {
-              dir: dir.clone(),
-              out: job::output_path(&dir, o),
-              target: Target::of(&slices, o),
-              boxes: false,
-              preview: false,
-            })
-            .collect()
+    let runner = Box::new(
+      |work: &Job, progress: &mut dyn FnMut(f64), cancel: &Cancel| {
+        let id = &work.id;
+        let dir = paths::recordings().join(id);
+        let done = |d: u64, t: u64| d as f64 / t.max(1) as f64;
+        if work.task == Task::Prepare {
+          log(format!("prepare {id} started"));
+          let out = job::prepare(
+            &dir,
+            &mut |line| log(format!("prepare {id}: {line}")),
+            &mut |d, t| progress(done(d, t)),
+            cancel,
+          )?;
+          return Ok(out.to_string_lossy().into_owned());
         }
-      };
-      let mut written = Vec::new();
-      for (i, rj) in jobs.iter().enumerate() {
-        log(format!("render {id} started: {}", rj.out.display()));
-        let report = job::run(
-          rj,
-          &mut |line| log(format!("render {id}: {line}")),
-          &mut |d, t| progress((i as f64 + done(d, t)) / jobs.len() as f64),
-        )?;
-        written.push(report.out.to_string_lossy().into_owned());
-      }
-      written
-        .pop()
-        .ok_or_else(|| format!("{id} has no outputs to render"))
-    });
+        let jobs: Vec<RenderJob> = match &work.output {
+          Some(name) => vec![job::output_job(&dir, name)?],
+          None => {
+            let slices = job::load_slices(&dir)?;
+            slices
+              .outputs
+              .iter()
+              .map(|o| RenderJob {
+                dir: dir.clone(),
+                out: job::output_path(&dir, o),
+                target: Target::of(&slices, o),
+                boxes: false,
+                preview: false,
+              })
+              .collect()
+          }
+        };
+        let mut written = Vec::new();
+        for (i, rj) in jobs.iter().enumerate() {
+          log(format!("render {id} started: {}", rj.out.display()));
+          let report = job::run(
+            rj,
+            &mut |line| log(format!("render {id}: {line}")),
+            &mut |d, t| progress((i as f64 + done(d, t)) / jobs.len() as f64),
+            cancel,
+          )?;
+          written.push(report.out.to_string_lossy().into_owned());
+        }
+        written
+          .pop()
+          .ok_or_else(|| format!("{id} has no outputs to render"))
+      },
+    );
     let proxy = self.proxy.clone();
     let on_done = Box::new(move |f: &Finished| {
       let _ = proxy.send_event(UserEvent::RenderDone(f.clone()));
@@ -426,7 +450,8 @@ impl App {
   }
 
   /// Nothing is rendered when a recording stops. `render.on_stop` decides whether its preview
-  /// is prepared and the composition window opened.
+  /// is prepared and whether the composition window opens, at once, showing the preview being
+  /// prepared.
   fn stop_recording(&mut self) -> Result<String, String> {
     let r = self.recorder.take().ok_or("not recording")?;
     if let Some(o) = self.overlay.take() {
@@ -441,9 +466,15 @@ impl App {
       && let Some(q) = &mut self.queue
     {
       q.push(Job::prepare(&id));
-      self.open_when_prepared = Some((id.clone(), on_stop));
+      if on_stop == OnStop::Scrub {
+        self.notify_when_prepared = Some(id.clone());
+      }
     }
     self.show_render_state();
+    if on_stop == OnStop::Editor {
+      self.refresh_last_recording();
+      self.open_compose(Some(&id));
+    }
     Ok(id)
   }
 
@@ -464,7 +495,7 @@ impl App {
     Status {
       recording: self.recorder.as_ref().map(|r| r.id()),
       rendering: q.rendering,
-      queued: q.queued.iter().map(Job::label).collect(),
+      queued: q.queued.into_iter().collect(),
       last: q.last,
     }
   }
@@ -480,6 +511,10 @@ impl App {
       Request::Render { id, output } => self
         .queue_job(Job::render(&id, output.as_deref()))
         .map(|()| Response::with_id(id)),
+      Request::Cancel { id, output } => Ok(Response {
+        cancelled: Some(self.cancel(|j| j.selected_by(id.as_deref(), output.as_deref()))),
+        ..Response::ok()
+      }),
       Request::Resegment => match self.recorder.as_mut() {
         Some(r) => r.resegment().map(|()| Response::with_id(r.id())),
         None => Err("not recording".into()),
@@ -516,6 +551,18 @@ impl App {
     Ok(())
   }
 
+  fn cancel(&mut self, pick: impl Fn(&Job) -> bool) -> Vec<Job> {
+    let Some(q) = &mut self.queue else {
+      return Vec::new();
+    };
+    let cancelled = q.cancel(pick);
+    for j in &cancelled {
+      log(format!("cancel {}", j.label()));
+    }
+    self.show_render_state();
+    cancelled
+  }
+
   fn on_hotkey(&mut self, id: u32) {
     let action = self
       .hotkeys
@@ -535,6 +582,7 @@ impl App {
   fn on_render_done(&mut self, f: Finished) {
     let label = f.job.label();
     match (f.job.task, &f.result) {
+      (_, Err(_)) if f.cancelled => log(format!("{label} cancelled")),
       (Task::Render, Ok(path)) => {
         log(format!("render {label} done: {path}"));
         notify::post(&f.job.id, "Render finished", &label);
@@ -554,18 +602,13 @@ impl App {
       if let Some(w) = &mut self.compose {
         w.preview_ready(&f.job.id, &f.result, mtm);
       }
-      let waiting = self
-        .open_when_prepared
-        .take_if(|(id, _)| *id == f.job.id)
-        .map(|(_, mode)| mode);
-      match (waiting, &f.result) {
-        (Some(OnStop::Editor), Ok(_)) => self.open_compose(Some(&f.job.id)),
-        (Some(OnStop::Scrub), Ok(_)) => notify::post(
+      let waiting = self.notify_when_prepared.take_if(|id| *id == f.job.id);
+      if waiting.is_some() && f.result.is_ok() {
+        notify::post(
           &f.job.id,
           "Preview ready",
           &format!("{}: pick slices and render in Compose.", f.job.id),
-        ),
-        _ => {}
+        );
       }
     }
     self.show_render_state();
@@ -597,19 +640,25 @@ impl App {
         r.progress * 100.0,
         s.queued.len()
       ),
-      (None, Some(Finished { job, result: Ok(_) })) => format!("Last: {}", job.label()),
+      (
+        None,
+        Some(Finished {
+          job, result: Ok(_), ..
+        }),
+      ) => format!("Last: {}", job.label()),
       (
         None,
         Some(Finished {
           job,
-          result: Err(_),
+          cancelled: true,
+          ..
         }),
-      ) => {
-        format!("Failed: {}", job.label())
-      }
+      ) => format!("Cancelled: {}", job.label()),
+      (None, Some(Finished { job, .. })) => format!("Failed: {}", job.label()),
       (None, None) => "No renders yet".into(),
     };
     tray.render_state.set_text(text);
+    self.refresh_queue_menu(&s);
     self.refresh_icon();
 
     tray.last.set_enabled(self.last_id.is_some());
@@ -628,6 +677,45 @@ impl App {
     tray.last_render.set_text(label);
     tray.last_render.set_enabled(ready);
     tray.last_raw.set_enabled(first_raw(&dir).is_some());
+  }
+
+  /// Rebuilds the Render Queue submenu when the running or queued jobs change.
+  fn refresh_queue_menu(&self, s: &QueueStatus) {
+    let Some(tray) = &self.tray else { return };
+    let running = s.rendering.as_ref().map(|r| r.job.clone());
+    let queued: Vec<Job> = s.queued.iter().cloned().collect();
+    let jobs = Some((running.clone(), queued.clone()));
+    if *tray.queue_shown.borrow() == jobs {
+      return;
+    }
+    *tray.queue_shown.borrow_mut() = jobs;
+    let mut rows = tray.queue_rows.borrow_mut();
+    while tray.queue.remove_at(0).is_some() {}
+    rows.clear();
+    if let Some(j) = &running {
+      rows.push(QueueRow {
+        item: MenuItem::new(format!("Stop {} (running)", j.label()), true, None),
+        job: Some(j.clone()),
+      });
+    }
+    for j in &queued {
+      rows.push(QueueRow {
+        item: MenuItem::new(format!("Remove {}", j.label()), true, None),
+        job: Some(j.clone()),
+      });
+    }
+    for row in rows.iter() {
+      let _ = tray.queue.append(&row.item);
+    }
+    if rows.len() > 1 {
+      let _ = tray.queue.append(&PredefinedMenuItem::separator());
+      rows.push(QueueRow {
+        item: MenuItem::new("Cancel All", true, None),
+        job: None,
+      });
+      let _ = tray.queue.append(&rows.last().unwrap().item);
+    }
+    tray.queue.set_enabled(!rows.is_empty());
   }
 
   /// The menu bar icon: filled while recording, filling from the left while rendering.
@@ -764,6 +852,19 @@ impl App {
       self.open_compose(None);
       return;
     }
+    let picked = tray
+      .queue_rows
+      .borrow()
+      .iter()
+      .find(|r| event.id == *r.item.id())
+      .map(|r| r.job.clone());
+    if let Some(job) = picked {
+      match job {
+        Some(job) => self.cancel(|j| *j == job),
+        None => self.cancel(|_| true),
+      };
+      return;
+    }
     if event.id == *tray.settings.id() {
       let mtm = MainThreadMarker::new().expect("main thread");
       self
@@ -778,46 +879,46 @@ impl App {
   }
 }
 
-impl ApplicationHandler<UserEvent> for App {
-  fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
-    match cause {
-      // tray-icon requires the NSApplication run loop to be live before the item is created.
-      StartCause::Init => self.on_launch(),
-      StartCause::ResumeTimeReached { .. } => {
-        self.tick_recording();
-        self.refresh_last_recording();
-        self.show_render_state();
-        if let Some(q) = &self.queue {
-          let mtm = MainThreadMarker::new().expect("main thread");
-          self
-            .panel
-            .get_or_insert_with(|| render_panel::RenderPanel::new(mtm))
-            .update(&q.status(), mtm);
-        }
-        let mut asked = Vec::new();
-        if let Some(w) = &mut self.compose {
-          let mtm = MainThreadMarker::new().expect("main thread");
-          w.tick(mtm);
-          asked = w.take_jobs();
-        }
-        if let Some(id) = self.settings.as_mut().and_then(|s| s.tick()) {
-          asked.push(Job::prepare(&id));
-        }
-        for work in asked {
-          if let Err(e) = self.queue_job(work) {
-            log(format!("queue: {e}"));
-          }
-        }
-        if self.last_sweep.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
-          self.sweep();
-        }
-        self.refresh_permissions();
-        if let Some(setup) = self.setup.as_ref().filter(|s| s.is_visible()) {
-          setup.refresh();
-        }
+impl App {
+  fn tick(&mut self) {
+    self.tick_recording();
+    self.refresh_last_recording();
+    self.show_render_state();
+    if let Some(status) = self.queue.as_ref().map(RenderQueue::status) {
+      let mtm = MainThreadMarker::new().expect("main thread");
+      let stop = self
+        .panel
+        .get_or_insert_with(|| render_panel::RenderPanel::new(mtm))
+        .update(&status, mtm);
+      if let Some(job) = stop {
+        self.cancel(|j| *j == job);
       }
-      _ => {}
     }
+    let mut asked = Vec::new();
+    if let Some(w) = &mut self.compose {
+      let mtm = MainThreadMarker::new().expect("main thread");
+      w.tick(mtm);
+      asked = w.take_jobs();
+    }
+    if let Some(id) = self.settings.as_mut().and_then(|s| s.tick()) {
+      asked.push(Job::prepare(&id));
+    }
+    for work in asked {
+      if let Err(e) = self.queue_job(work) {
+        log(format!("queue: {e}"));
+      }
+    }
+    if self.last_sweep.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
+      self.sweep();
+    }
+    self.refresh_permissions();
+    if let Some(setup) = self.setup.as_ref().filter(|s| s.is_visible()) {
+      setup.refresh();
+    }
+  }
+
+  /// How often ticks come in the current state.
+  fn period(&self) -> Duration {
     let rendering = self
       .queue
       .as_ref()
@@ -825,7 +926,7 @@ impl ApplicationHandler<UserEvent> for App {
       || self.panel.as_ref().is_some_and(|p| p.is_active());
     let window_open = self.compose.as_ref().is_some_and(|g| g.is_visible())
       || self.settings.as_ref().is_some_and(|s| s.is_visible());
-    let period = if self.overlay.is_some() {
+    if self.overlay.is_some() {
       OVERLAY_TICK
     } else if window_open {
       COMPOSE_WINDOW_TICK
@@ -835,8 +936,22 @@ impl ApplicationHandler<UserEvent> for App {
       RENDERING_TICK
     } else {
       PERMISSION_POLL
-    };
-    event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + period));
+    }
+  }
+}
+
+impl ApplicationHandler<UserEvent> for App {
+  fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+    let now = Instant::now();
+    let (due, _) = self.pacer.wake(now, self.period());
+    match cause {
+      // tray-icon requires the NSApplication run loop to be live before the item is created.
+      StartCause::Init => self.on_launch(),
+      _ if due => self.tick(),
+      _ => {}
+    }
+    let (_, next) = self.pacer.wake(now, self.period());
+    event_loop.set_control_flow(ControlFlow::WaitUntil(next));
   }
 
   fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
@@ -890,11 +1005,12 @@ fn main() {
     recorder: None,
     queue: None,
     last_sweep: None,
+    pacer: pacer::Pacer::default(),
     last_disk_check: None,
     hotkeys: None,
     overlay: None,
     compose: None,
-    open_when_prepared: None,
+    notify_when_prepared: None,
     settings: None,
     panel: None,
     last_id: None,

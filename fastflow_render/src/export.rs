@@ -9,6 +9,8 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use fastflow_core::cancel::Cancel;
+
 use crate::{RenderError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +84,7 @@ fn run_ffmpeg(
   tail: &[&str],
   out: &Path,
   progress: &mut dyn FnMut(f64),
+  cancel: &Cancel,
 ) -> Result<()> {
   let total = output_duration(spec).max(0.001);
   let mut child = Command::new(ffmpeg()?)
@@ -103,6 +106,11 @@ fn run_ffmpeg(
     .spawn()?;
   let stdout = child.stdout.take().expect("piped stdout");
   for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+    if cancel.is_cancelled() {
+      let _ = child.kill();
+      let _ = child.wait();
+      return Err(RenderError::Cancelled);
+    }
     if let Some(us) = line.strip_prefix("out_time_us=")
       && let Ok(us) = us.trim().parse::<f64>()
     {
@@ -121,7 +129,7 @@ fn run_ffmpeg(
 }
 
 /// Writes the export and returns its size in bytes.
-pub fn export(spec: &ExportSpec, progress: &mut dyn FnMut(f64)) -> Result<u64> {
+pub fn export(spec: &ExportSpec, progress: &mut dyn FnMut(f64), cancel: &Cancel) -> Result<u64> {
   if spec.to <= spec.from {
     return Err(RenderError::Encode("the range is empty".into()));
   }
@@ -133,7 +141,7 @@ pub fn export(spec: &ExportSpec, progress: &mut dyn FnMut(f64)) -> Result<u64> {
         filter(spec),
         spec.colors.clamp(2, 256)
       );
-      run_ffmpeg(spec, &graph, &["-loop", "0"], &spec.out, progress)?;
+      run_ffmpeg(spec, &graph, &["-loop", "0"], &spec.out, progress, cancel)?;
     }
     Format::Webp => {
       let frames = spec.out.with_extension("frames");
@@ -141,7 +149,7 @@ pub fn export(spec: &ExportSpec, progress: &mut dyn FnMut(f64)) -> Result<u64> {
       fs::create_dir_all(&frames)?;
       let pattern = frames.join("f%05d.png");
       let mut half = |p: f64| progress(p * 0.8);
-      let result = run_ffmpeg(spec, &filter(spec), &[], &pattern, &mut half)
+      let result = run_ffmpeg(spec, &filter(spec), &[], &pattern, &mut half, cancel)
         .and_then(|()| assemble_webp(spec, &frames));
       let _ = fs::remove_dir_all(&frames);
       result?;
@@ -198,7 +206,7 @@ pub fn estimate(spec: &ExportSpec, scratch: &Path) -> Result<u64> {
     out: scratch.join(format!("estimate.{}", spec.format.extension())),
     ..spec.clone()
   };
-  let bytes = export(&probe, &mut |_| {})?;
+  let bytes = export(&probe, &mut |_| {}, &Cancel::new())?;
   let _ = fs::remove_file(&probe.out);
   Ok((bytes as f64 * span / sample) as u64)
 }

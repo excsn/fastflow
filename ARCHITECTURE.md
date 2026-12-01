@@ -11,7 +11,7 @@ fastflow captures once and edits afterwards. A recording is the untouched screen
 | `fastflow_desktop` | window sampling, the input event tap, display lookup and permission checks |
 | `fastflow_render` | frame sources and sinks, the compositor, crop, focus blur, proxies and the render job |
 | `fastflow_daemon` | the socket protocol, server, render queue, retention sweep and standard paths |
-| `fastflow_cli` | the `fastflow` command: socket client plus local render, preview and diagram |
+| `fastflow_cli` | the `fastflow` command: socket client, local render, preview and diagram plus `fastflow mcp`, an MCP server over the same socket |
 | `fastflow_ui_macos` | the menu bar app: tray, setup window, recorder, live overlay, hotkeys, notifications, crash recovery |
 
 `fastflow_core` depends on nothing platform-specific. `fastflow_daemon` takes the render as an injected function, so it depends on no backend. `fastflow_ui_macos` is the only crate that knows about the app bundle.
@@ -54,7 +54,7 @@ The live overlay feeds the same `Director` and `plan_move` in wall-clock time, s
 
 ## The app
 
-The tray, the socket and hotkeys all end up on the main thread through the winit event loop, where the recorder lives. The queue's worker thread runs one job at a time. A job either prepares a recording's proxy and scrub file or renders its outputs. Stopping a recording only prepares. Rendering waits for Compose…, the CLI or the socket. The socket is `~/Library/Application Support/com.excsn.mac.fastflow/sock`, newline-delimited json. At launch the app recovers recordings a dead instance left behind and sweeps raw footage kept 7 days past its render. It opens the setup window if a grant is missing.
+The tray, the socket and hotkeys all end up on the main thread through the winit event loop, where the recorder lives. The queue's worker thread runs one job at a time. A job either prepares a recording's proxy and scrub file or renders its outputs. A prepare goes ahead of queued renders and is not queued again while it runs. A cancel drops queued jobs and sets the running job's `Cancel` token. The render stops at its next frame through `CancelSink` and ffmpeg children are killed. Stopping a recording only prepares. It also opens Compose… at once. Rendering waits for Compose…, the CLI or the socket. The socket is `~/Library/Application Support/com.excsn.mac.fastflow/sock`, newline-delimited json. At launch the app recovers recordings a dead instance left behind and sweeps raw footage kept 7 days past its render. It opens the setup window if a grant is missing.
 
 ## Testing
 

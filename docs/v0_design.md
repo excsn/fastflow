@@ -90,7 +90,7 @@ When a recording stops the app writes a 960-wide proxy, then `scrub.mp4` from it
 
 ## Slices
 
-Nothing renders until it is asked for. A recording's `slices.toml` names slices and outputs. A slice is a range in source seconds. An output plays a list of slices in order as an mp4, GIF or WebP. Each slice plays at most once in an output. An output with an empty list plays the whole recording. A recording without the file has one mp4 output named `render` with an empty list.
+Nothing renders until it is asked for. A recording's `slices.toml` names slices and outputs. A slice is a range in source seconds. An output plays a list of slices in order as an mp4, GIF or WebP. Each slice plays at most once in an output. A recording starts with `slice-1` covering all of it and one mp4 output named `render` that plays it. It is an ordinary slice: the user changes its range and adds more. An output with an empty list plays the whole recording. A file with no slices gains `slice-1` when it is loaded and its empty outputs play it.
 
 A slice is a window of the whole recording's timeline, so it is paced, framed and focused exactly as the full render is at that moment. At a join the camera cuts to where it was at that point. An output's `dissolve_ms` cross-dissolves each join and shortens the output by that much.
 
@@ -106,7 +106,7 @@ A GIF or WebP output is rendered at its own width and frame rate to an intermedi
 
 - **Packaging.** Screen Recording and Input Monitoring grants belong to an app's code signature, so fastflow is a background-only `.app` with a menu bar item, installed to `/Applications` and built from source on the Mac that runs it. An ad-hoc signature changes on every rebuild and loses the grants.
 - **Setup.** A setup window resets stale grants with `tccutil`, requests Input Monitoring before Screen Recording and offers one restart, since neither grant takes effect in a running process.
-- **Daemon.** The app owns recording and a render queue behind a unix socket. The tray and the CLI are both clients. Stopping a recording queues the proxy and scrub file and, with `render.on_stop = "editor"`, opens Compose… when they are ready.
+- **Daemon.** The app owns recording and a render queue behind a unix socket. The tray and the CLI are both clients. Stopping a recording queues the proxy and scrub file and, with `render.on_stop = "editor"`, opens Compose… at once. Compose… shows the preview when it is ready. Queued and running jobs can be cancelled.
 - **Recovery.** A recording left behind by a dead instance is found at launch by its `state.json`. An orphaned ffmpeg is stopped, the segment's length is read from the fragmented file and the recording is marked recovered. It is never rendered automatically.
 - **Retention.** Raw footage is deleted 7 days after its render unless the recording is pinned. Recording is refused below 5GB free, warned below 20GB and stopped cleanly below 2GB.
 

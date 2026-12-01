@@ -8,8 +8,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-  NSDragOperation, NSDraggingInfo, NSEvent, NSPasteboardItem, NSPasteboardWriting, NSScrollView,
-  NSTableColumn, NSTableView, NSTableViewDataSource, NSTableViewDropOperation,
+  NSDragOperation, NSDraggingInfo, NSEvent, NSLayoutConstraint, NSPasteboardItem,
+  NSPasteboardWriting, NSScrollView, NSTableColumn, NSTableView, NSTableViewDataSource,
+  NSTableViewDropOperation,
 };
 use objc2_foundation::{
   NSArray, NSIndexSet, NSInteger, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
@@ -212,7 +213,7 @@ impl ListTable {
     table: &ListTable,
     mtm: MainThreadMarker,
     size: (f64, f64),
-  ) -> Retained<NSScrollView> {
+  ) -> (Retained<NSScrollView>, Retained<NSLayoutConstraint>) {
     let scroll = NSScrollView::initWithFrame(
       NSScrollView::alloc(mtm),
       NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(size.0, size.1)),
@@ -220,15 +221,13 @@ impl ListTable {
     scroll.setDocumentView(Some(table));
     scroll.setHasVerticalScroller(true);
     scroll.setBorderType(objc2_app_kit::NSBorderType::BezelBorder);
-    scroll
-      .widthAnchor()
-      .constraintEqualToConstant(size.0)
-      .setActive(true);
+    let width = scroll.widthAnchor().constraintEqualToConstant(size.0);
+    width.setActive(true);
     scroll
       .heightAnchor()
       .constraintEqualToConstant(size.1)
       .setActive(true);
-    scroll
+    (scroll, width)
   }
 
   /// Replaces the rows when they changed. `names[i]` is the slice row `i` shows.

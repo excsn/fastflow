@@ -15,6 +15,14 @@ pub enum Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output: Option<String>,
   },
+  /// Cancel the jobs of recording `id`. With `output` only that render is cancelled. Without `id`
+  /// every job is. A queued job is dropped and a running one is stopped.
+  Cancel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
+  },
   List {
     #[serde(default = "default_limit")]
     limit: usize,
@@ -59,6 +67,8 @@ pub struct Response {
   pub recordings: Option<Vec<RecordingEntry>>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub shot: Option<Shot>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub cancelled: Option<Vec<Job>>,
 }
 
 impl Response {
@@ -90,7 +100,7 @@ impl Response {
 pub struct Status {
   pub recording: Option<String>,
   pub rendering: Option<Rendering>,
-  pub queued: Vec<String>,
+  pub queued: Vec<Job>,
   pub last: Option<Finished>,
 }
 
@@ -131,6 +141,14 @@ impl Job {
     }
   }
 
+  /// Whether a cancel naming recording `id` and output `output` covers this job. No `id` covers
+  /// every job. An `output` covers only that render.
+  pub fn selected_by(&self, id: Option<&str>, output: Option<&str>) -> bool {
+    let Some(id) = id else { return true };
+    self.id == id
+      && output.is_none_or(|o| self.task == Task::Render && self.output.as_deref() == Some(o))
+  }
+
   /// How the job reads in a status line.
   pub fn label(&self) -> String {
     match (self.task, &self.output) {
@@ -155,6 +173,9 @@ pub struct Finished {
   pub job: Job,
   /// `Ok` holds the rendered file. `Err` holds why the render failed.
   pub result: Result<String, String>,
+  /// The job was stopped by a cancel. `result` is then an `Err`.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub cancelled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -200,12 +221,47 @@ mod tests {
         background: None,
       }
     );
+    let r: Request = serde_json::from_str(r#"{"cmd":"cancel","id":"x"}"#).unwrap();
+    assert_eq!(
+      r,
+      Request::Cancel {
+        id: Some("x".into()),
+        output: None,
+      }
+    );
+    assert_eq!(
+      serde_json::to_string(&Request::Cancel {
+        id: None,
+        output: None
+      })
+      .unwrap(),
+      r#"{"cmd":"cancel"}"#
+    );
     let r: Request = serde_json::from_str(r#"{"cmd":"list"}"#).unwrap();
     assert_eq!(r, Request::List { limit: 5 });
     assert_eq!(
       serde_json::to_string(&Request::Stop).unwrap(),
       r#"{"cmd":"stop"}"#
     );
+  }
+
+  #[test]
+  fn a_cancel_selects_by_recording_then_output() {
+    let prepare = Job::prepare("a");
+    let all = Job::render("a", None);
+    let demo = Job::render("a", Some("demo"));
+    let other = Job::render("b", Some("demo"));
+    let picked = |id, output| {
+      [&prepare, &all, &demo, &other]
+        .iter()
+        .filter(|j| j.selected_by(id, output))
+        .count()
+    };
+    assert_eq!(picked(None, None), 4);
+    assert_eq!(picked(Some("a"), None), 3);
+    assert_eq!(picked(Some("a"), Some("demo")), 1);
+    assert!(demo.selected_by(Some("a"), Some("demo")));
+    assert_eq!(picked(Some("c"), None), 0);
   }
 
   #[test]

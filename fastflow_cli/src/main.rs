@@ -1,7 +1,10 @@
+mod mcp;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use fastflow_core::cancel::Cancel;
 use fastflow_core::slices::Format;
 use fastflow_daemon::paths;
 use fastflow_daemon::protocol::{Finished, Request, Response};
@@ -15,6 +18,11 @@ const USAGE: &str = "usage:
   fastflow list [n]                the newest n recordings, default 5
   fastflow render <id> [--output <name>]
                                    queue a render in the app, every output or one
+  fastflow cancel [<id> [--output <name>]]
+                                   cancel queued and running jobs in the app: every
+                                   job, a recording's jobs or one output's render
+  fastflow mcp                     serve the app and these commands to an AI agent
+                                   as an MCP server over stdin and stdout
   fastflow shot --app <name> -o <file> [--size <w>x<h>] [--background #rrggbb]
                                    a PNG of the app's largest window, by name or
                                    bundle id. --size places it on an opaque canvas
@@ -54,6 +62,8 @@ fn main() -> ExitCode {
     (Some("start"), []) => ask(Request::Start).map(|r| println!("recording {}", id(&r))),
     (Some("stop"), []) => ask(Request::Stop).map(|r| println!("stopped {}", id(&r))),
     (Some("status"), []) => ask(Request::Status).map(print_status),
+    (Some("cancel"), rest) => parse_cancel(rest).and_then(ask).map(print_cancelled),
+    (Some("mcp"), []) => mcp::serve(&mcp::App),
     (Some("list"), rest) => parse_limit(rest)
       .and_then(|limit| ask(Request::List { limit }))
       .map(print_list),
@@ -72,7 +82,7 @@ fn main() -> ExitCode {
       .map_err(|_| USAGE.to_string())
       .and_then(|c| diagram(target, c)),
     (Some("proxy"), [target]) => resolve(target)
-      .and_then(|dir| job::make_proxy(&dir))
+      .and_then(|dir| job::make_proxy(&dir, &Cancel::new()))
       .map(|p| println!("wrote {}", p.display())),
     (Some("scrub"), [target]) => resolve(target).and_then(|dir| scrub(&dir)),
     (Some("preview"), [target, rest @ ..]) => resolve(target).and_then(|dir| preview(dir, rest)),
@@ -161,14 +171,18 @@ fn gif(target: &str, args: &[String]) -> Result<(), String> {
   spec.out = out.unwrap_or_else(|| dir.join(format!("clip.{}", spec.format.extension())));
 
   let mut last = u64::MAX;
-  let bytes = export::export(&spec, &mut |p| {
-    let pct = (p * 100.0) as u64;
-    if pct != last {
-      last = pct;
-      eprint!("\rexporting {pct:3}%");
-      let _ = std::io::stderr().flush();
-    }
-  })
+  let bytes = export::export(
+    &spec,
+    &mut |p| {
+      let pct = (p * 100.0) as u64;
+      if pct != last {
+        last = pct;
+        eprint!("\rexporting {pct:3}%");
+        let _ = std::io::stderr().flush();
+      }
+    },
+    &Cancel::new(),
+  )
   .map_err(|e| e.to_string())?;
   eprintln!(
     "\nwrote {} ({:.1} MB, {:.1}s)",
@@ -193,6 +207,11 @@ fn raw_file(dir: &std::path::Path) -> Result<String, String> {
 }
 
 fn diagram(target: &str, cols: usize) -> Result<(), String> {
+  println!("{}", diagram_text(target, cols)?);
+  Ok(())
+}
+
+fn diagram_text(target: &str, cols: usize) -> Result<String, String> {
   let dir = resolve(target)?;
   let plan = job::plan(&dir, &mut |_| {})?;
   let cameras: Vec<(f64, &fastflow_core::camera::CameraTrack)> =
@@ -207,8 +226,7 @@ fn diagram(target: &str, cols: usize) -> Result<(), String> {
     },
     cols,
   );
-  println!("{text}");
-  Ok(())
+  Ok(text)
 }
 
 fn set_pinned(id: &str, pinned: bool) -> Result<(), String> {
@@ -270,6 +288,34 @@ fn parse_shot(rest: &[String]) -> Result<Request, String> {
   })
 }
 
+fn parse_cancel(rest: &[String]) -> Result<Request, String> {
+  match rest {
+    [] => Ok(Request::Cancel {
+      id: None,
+      output: None,
+    }),
+    [id] => Ok(Request::Cancel {
+      id: Some(id.clone()),
+      output: None,
+    }),
+    [id, flag, name] if flag == "--output" => Ok(Request::Cancel {
+      id: Some(id.clone()),
+      output: Some(name.clone()),
+    }),
+    _ => Err(USAGE.into()),
+  }
+}
+
+fn print_cancelled(r: Response) {
+  let jobs = r.cancelled.unwrap_or_default();
+  if jobs.is_empty() {
+    println!("nothing to cancel");
+  }
+  for j in jobs {
+    println!("cancelled  {}", j.label());
+  }
+}
+
 fn parse_limit(rest: &[String]) -> Result<usize, String> {
   match rest {
     [] => Ok(5),
@@ -288,17 +334,24 @@ fn print_status(r: Response) {
     Some(r) => println!("rendering  {} {:.0}%", r.job.label(), r.progress * 100.0),
     None => println!("rendering  -"),
   }
-  if !s.queued.is_empty() {
-    println!("queued     {}", s.queued.join(" "));
+  for j in &s.queued {
+    println!("queued     {}", j.label());
   }
   match &s.last {
     Some(Finished {
       job,
       result: Ok(path),
+      ..
     }) => println!("last       {} -> {path}", job.label()),
     Some(Finished {
       job,
+      cancelled: true,
+      ..
+    }) => println!("last       {} cancelled", job.label()),
+    Some(Finished {
+      job,
       result: Err(e),
+      ..
     }) => println!("last       {} failed: {e}", job.label()),
     None => {}
   }
@@ -450,11 +503,16 @@ fn preview(dir: PathBuf, args: &[String]) -> Result<(), String> {
 
 fn scrub(dir: &std::path::Path) -> Result<(), String> {
   if !dir.join(job::PROXY_FILE).is_file() {
-    let p = job::make_proxy(dir)?;
+    let p = job::make_proxy(dir, &Cancel::new())?;
     eprintln!("wrote {}", p.display());
   }
   let started = std::time::Instant::now();
-  let out = job::make_scrub(dir, &mut |_| {}, &mut progress_line("scrubbing"))?;
+  let out = job::make_scrub(
+    dir,
+    &mut |_| {},
+    &mut progress_line("scrubbing"),
+    &Cancel::new(),
+  )?;
   eprintln!(
     "\nwrote {} in {:.1}s",
     out.display(),
@@ -480,6 +538,7 @@ fn render(job: &RenderJob) -> Result<(), String> {
     job,
     &mut |line| eprintln!("{line}"),
     &mut progress_line("rendering"),
+    &Cancel::new(),
   )?;
   eprintln!(
     "\nwrote {} ({} frames) in {:.1}s",

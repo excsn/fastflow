@@ -10,6 +10,7 @@ pub mod synthetic;
 
 use std::fmt;
 
+use fastflow_core::cancel::Cancel;
 use fastflow_core::recording::SegmentInfo;
 
 /// RGBA8, rows packed with no padding.
@@ -41,6 +42,7 @@ pub enum RenderError {
   Io(std::io::Error),
   Decode(String),
   Encode(String),
+  Cancelled,
 }
 
 impl fmt::Display for RenderError {
@@ -49,6 +51,7 @@ impl fmt::Display for RenderError {
       RenderError::Io(e) => write!(f, "render i/o: {e}"),
       RenderError::Decode(why) => write!(f, "decode: {why}"),
       RenderError::Encode(why) => write!(f, "encode: {why}"),
+      RenderError::Cancelled => write!(f, "cancelled"),
     }
   }
 }
@@ -76,4 +79,68 @@ pub trait FrameSource {
 pub trait FrameSink {
   fn write(&mut self, frame: &Frame) -> Result<()>;
   fn finish(self: Box<Self>) -> Result<()>;
+}
+
+/// Passes frames on to `inner` until `cancel` is set, then refuses the next one.
+pub struct CancelSink {
+  inner: Box<dyn FrameSink>,
+  cancel: Cancel,
+}
+
+impl CancelSink {
+  pub fn new(inner: Box<dyn FrameSink>, cancel: Cancel) -> CancelSink {
+    CancelSink { inner, cancel }
+  }
+}
+
+impl FrameSink for CancelSink {
+  fn write(&mut self, frame: &Frame) -> Result<()> {
+    if self.cancel.is_cancelled() {
+      return Err(RenderError::Cancelled);
+    }
+    self.inner.write(frame)
+  }
+
+  fn finish(self: Box<Self>) -> Result<()> {
+    self.inner.finish()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::compositor::{self, Framing, RenderSettings};
+  use crate::synthetic::{RecordingSink, SyntheticSource};
+  use fastflow_core::cancel::Cancel;
+  use fastflow_core::config::PacingConfig;
+  use fastflow_core::timeline::Timeline;
+
+  #[test]
+  fn a_cancelled_render_stops_at_the_next_frame() {
+    let timeline = Timeline::build(&[1.0], 4.0, &PacingConfig::default());
+    let mut src = SyntheticSource::new((8, 4), 30.0, 120);
+    let cancel = Cancel::new();
+    let mut sink = CancelSink::new(Box::new(RecordingSink::default()), cancel.clone());
+    let mut written = 0;
+    let result = compositor::render(
+      &mut src,
+      &mut sink,
+      &timeline,
+      Framing::Prefitted,
+      None,
+      RenderSettings {
+        size: (8, 4),
+        fps: 30,
+      },
+      &mut |done, _| {
+        written = done;
+        if done == 3 {
+          cancel.clone().cancel();
+        }
+      },
+    );
+    assert!(matches!(result, Err(RenderError::Cancelled)), "{result:?}");
+    assert_eq!(written, 3);
+    assert_eq!(RenderError::Cancelled.to_string(), "cancelled");
+  }
 }

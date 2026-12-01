@@ -31,7 +31,7 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_se
 use objc2_app_kit::{
   NSApplication, NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSEvent, NSFont,
   NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSLayoutAttribute,
-  NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle, NSSegmentSwitchTracking,
+  NSLayoutConstraintOrientation, NSLineBreakMode, NSPopUpButton, NSSegmentSwitchTracking,
   NSSegmentedControl, NSStackView, NSStringDrawing, NSTextField, NSUserInterfaceLayoutOrientation,
   NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
 };
@@ -44,12 +44,16 @@ use objc2_foundation::{
 
 use crate::applog::log;
 use crate::list_table::{Kind, ListEvent, ListTable};
-use crate::track::{Drag, Hit, Layout, apply, lanes};
+use crate::playhead;
+use crate::track::{Drag, Hit, Layout, apply, track_lanes};
 
+/// The narrowest the player is. It widens to the row of format controls when that is wider,
+/// and the bar, the track and the play list end where it ends.
 const PLAYER_SIZE: (f64, f64) = (640.0, 360.0);
-const RANGE_HEIGHT: f64 = 44.0;
+const ROW_SPACING: f64 = 10.0;
+const RANGE_HEIGHT: f64 = 56.0;
 const NAME_WIDTH: f64 = 140.0;
-/// The slice list and the play list. Together with the gap they span the player's width.
+/// The slice list and the play list. The play list is widened to span the player's width.
 const LIST_SIZES: ((f64, f64), (f64, f64)) = ((390.0, 130.0), (240.0, 130.0));
 /// How long settings must stay unchanged before a new size estimate starts.
 const ESTIMATE_AFTER: Duration = Duration::from_millis(500);
@@ -287,7 +291,7 @@ impl SliceTrack {
       return;
     }
     let ranges: Vec<Range<f64>> = bands.iter().map(|b| b.range.clone()).collect();
-    *iv.lanes.borrow_mut() = lanes(&ranges);
+    *iv.lanes.borrow_mut() = track_lanes(&ranges);
     *iv.bands.borrow_mut() = bands;
     iv.selected.set(selected);
     self.setNeedsDisplay(true);
@@ -571,8 +575,185 @@ impl Scrub {
   }
 }
 
+const PLAY_BAR_HEIGHT: f64 = 16.0;
+const KNOB_RADIUS: f64 = 6.0;
+
+type OnBarDrag = Box<dyn Fn(f64)>;
+
+pub struct PlayBarIvars {
+  shown: Cell<f64>,
+  held: Cell<Option<f64>>,
+  dropped: Cell<Option<f64>>,
+  /// The ranges being played and the one playing now, in scrub-file seconds.
+  playing: RefCell<(Vec<Range<f64>>, usize)>,
+  /// Called with the scrub-file time under the pointer from inside the mouse handlers, so the
+  /// frame does not wait for the app's next tick.
+  on_drag: RefCell<Option<OnBarDrag>>,
+}
+
+define_class!(
+    // SAFETY: NSView has no subclassing requirements for the overridden methods and PlayBar
+    // does not implement Drop.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "FastflowPlayBar"]
+    #[ivars = PlayBarIvars]
+    pub struct PlayBar;
+
+    impl PlayBar {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.hold(event);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            self.hold(event);
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            let f = self.fraction(event);
+            let iv = self.ivars();
+            iv.held.set(None);
+            iv.dropped.set(Some(f));
+            iv.shown.set(f);
+            self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            self.draw();
+        }
+    }
+);
+
+/// The play bar under the player. It shows how far playback is through what is playing, and
+/// dragging it moves the player there.
+impl PlayBar {
+  fn new(mtm: MainThreadMarker) -> Retained<Self> {
+    let this = Self::alloc(mtm).set_ivars(PlayBarIvars {
+      shown: Cell::new(0.0),
+      held: Cell::new(None),
+      dropped: Cell::new(None),
+      playing: RefCell::new((Vec::new(), 0)),
+      on_drag: RefCell::new(None),
+    });
+    let frame = NSRect::new(
+      NSPoint::new(0.0, 0.0),
+      NSSize::new(PLAYER_SIZE.0, PLAY_BAR_HEIGHT),
+    );
+    unsafe { msg_send![super(this), initWithFrame: frame] }
+  }
+
+  fn fraction(&self, event: &NSEvent) -> f64 {
+    let x = self.convertPoint_fromView(event.locationInWindow(), None).x;
+    let span = (self.bounds().size.width - 2.0 * KNOB_RADIUS).max(1.0);
+    ((x - KNOB_RADIUS) / span).clamp(0.0, 1.0)
+  }
+
+  fn hold(&self, event: &NSEvent) {
+    let f = self.fraction(event);
+    let iv = self.ivars();
+    iv.held.set(Some(f));
+    iv.shown.set(f);
+    self.setNeedsDisplay(true);
+    let t = playhead::locate(&iv.playing.borrow().0, f).1;
+    if let Some(on_drag) = iv.on_drag.borrow().as_ref()
+      && !iv.playing.borrow().0.is_empty()
+    {
+      on_drag(t);
+    }
+  }
+
+  /// What the player is playing: `windows` in order, now the `i`th.
+  fn set_playing(&self, windows: &[Range<f64>], i: usize) {
+    let mut playing = self.ivars().playing.borrow_mut();
+    if playing.0 != windows || playing.1 != i {
+      *playing = (windows.to_vec(), i);
+    }
+  }
+
+  /// Moves the bar to where the player is at `now`.
+  fn follow(&self, now: f64) {
+    let progress = {
+      let (windows, i) = &*self.ivars().playing.borrow();
+      playhead::progress(windows, *i, now)
+    };
+    self.show(progress);
+  }
+
+  /// Where the bar is held while it is dragged.
+  fn held(&self) -> Option<f64> {
+    self.ivars().held.get()
+  }
+
+  /// Where the bar was let go since the last call.
+  fn take_dropped(&self) -> Option<f64> {
+    self.ivars().dropped.take()
+  }
+
+  /// Shows playback at `fraction` unless the bar is being dragged.
+  fn show(&self, fraction: f64) {
+    let iv = self.ivars();
+    if iv.held.get().is_none() && iv.shown.get() != fraction {
+      iv.shown.set(fraction);
+      self.setNeedsDisplay(true);
+    }
+  }
+
+  fn draw(&self) {
+    let b = self.bounds();
+    let mid = b.size.height / 2.0;
+    let span = (b.size.width - 2.0 * KNOB_RADIUS).max(1.0);
+    let x = KNOB_RADIUS + self.ivars().shown.get() * span;
+    let groove = |from: f64, to: f64| {
+      NSRect::new(
+        NSPoint::new(from, mid - 2.0),
+        NSSize::new((to - from).max(0.0), 4.0),
+      )
+    };
+    NSColor::quaternaryLabelColor().setFill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+      groove(KNOB_RADIUS, KNOB_RADIUS + span),
+      2.0,
+      2.0,
+    )
+    .fill();
+    NSColor::controlAccentColor().setFill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(groove(KNOB_RADIUS, x), 2.0, 2.0)
+      .fill();
+    let knob = NSBezierPath::bezierPathWithOvalInRect(NSRect::new(
+      NSPoint::new(x - KNOB_RADIUS, mid - KNOB_RADIUS),
+      NSSize::new(2.0 * KNOB_RADIUS, 2.0 * KNOB_RADIUS),
+    ));
+    NSColor::whiteColor().setFill();
+    knob.fill();
+    NSColor::separatorColor().setStroke();
+    knob.setLineWidth(0.5);
+    knob.stroke();
+  }
+}
+
 fn label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
   NSTextField::labelWithString(&NSString::from_str(text), mtm)
+}
+
+/// A label whose text changes while the window is open. It truncates instead of widening the
+/// window, which cannot resize. Its tooltip holds the whole text.
+fn changing_label(mtm: MainThreadMarker) -> Retained<NSTextField> {
+  let l = label(mtm, "");
+  l.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+  l.setContentCompressionResistancePriority_forOrientation(
+    250.0,
+    NSLayoutConstraintOrientation::Horizontal,
+  );
+  l
 }
 
 fn popup(mtm: MainThreadMarker, items: &[String], selected: usize) -> Retained<NSPopUpButton> {
@@ -619,7 +800,7 @@ fn column(mtm: MainThreadMarker, views: &[Retained<NSView>]) -> Retained<NSView>
 fn row(mtm: MainThreadMarker, views: &[Retained<NSView>]) -> Retained<NSView> {
   let s = NSStackView::stackViewWithViews(&NSArray::from_retained_slice(views), mtm);
   s.setOrientation(NSUserInterfaceLayoutOrientation::Horizontal);
-  s.setSpacing(10.0);
+  s.setSpacing(ROW_SPACING);
   s.setAlignment(NSLayoutAttribute::CenterY);
   view(&s)
 }
@@ -716,6 +897,54 @@ impl Seeker {
   }
 }
 
+/// The open recording's player. The seeker is shared with the play bar, which seeks from its
+/// own mouse handlers. Dropping it detaches both from the bar.
+struct Playing {
+  player: Retained<AVPlayer>,
+  seeker: Rc<RefCell<Seeker>>,
+  bar: Retained<PlayBar>,
+  observer: Retained<AnyObject>,
+}
+
+/// How often the play bar follows the player while it plays.
+const FOLLOW_EVERY: f64 = 1.0 / 60.0;
+
+impl Playing {
+  fn new(player: Retained<AVPlayer>, bar: &Retained<PlayBar>) -> Playing {
+    let seeker = Rc::new(RefCell::new(Seeker::new(player.clone())));
+    let follower = bar.clone();
+    let follow = RcBlock::new(move |t: CMTime| follower.follow(unsafe { t.seconds() }));
+    let observer = unsafe {
+      player.addPeriodicTimeObserverForInterval_queue_usingBlock(
+        CMTime::with_seconds(FOLLOW_EVERY, 600),
+        None,
+        &follow,
+      )
+    };
+    let (p, s) = (player.clone(), Rc::clone(&seeker));
+    *bar.ivars().on_drag.borrow_mut() = Some(Box::new(move |t| {
+      unsafe { p.pause() };
+      s.borrow_mut().aim(t);
+    }));
+    Playing {
+      player,
+      seeker,
+      bar: bar.clone(),
+      observer,
+    }
+  }
+}
+
+impl Drop for Playing {
+  fn drop(&mut self) {
+    unsafe {
+      self.player.pause();
+      self.player.removeTimeObserver(&self.observer);
+    }
+    self.bar.ivars().on_drag.borrow_mut().take();
+  }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pressed {
   NewOutput,
@@ -772,7 +1001,7 @@ struct Loaded {
   length: f64,
   slices: Slices,
   /// Present once the scrub file is current.
-  player: Option<(Retained<AVPlayer>, Seeker)>,
+  player: Option<Playing>,
 }
 
 impl Loaded {
@@ -780,11 +1009,13 @@ impl Loaded {
     self.timeline.src_time_at(fraction * self.length)
   }
 
-  fn to_fraction(&self, src_t: f64) -> f64 {
+  /// Where a slice from `src.start` to `src.end` sits on the track.
+  fn to_fractions(&self, src: Range<f64>) -> Range<f64> {
     if self.length > 0.0 {
-      self.timeline.out_time_at(src_t) / self.length
+      self.timeline.out_time_at(src.start) / self.length
+        ..self.timeline.out_end_at(src.end) / self.length
     } else {
-      0.0
+      0.0..0.0
     }
   }
 
@@ -834,7 +1065,7 @@ pub struct ComposeWindow {
   ids: Vec<String>,
   range: Retained<SliceTrack>,
   range_label: Retained<NSTextField>,
-  played: Retained<NSProgressIndicator>,
+  played: Retained<PlayBar>,
   slice_table: Retained<ListTable>,
   /// The slice the table showed selected last tick.
   table_selected: Option<String>,
@@ -911,6 +1142,16 @@ fn set(t: &NSTextField, text: &str) {
   t.setStringValue(&NSString::from_str(text));
 }
 
+/// Sets a `changing_label`, with the whole text as its tooltip.
+fn set_changing(t: &NSTextField, text: &str) {
+  set(t, text);
+  t.setToolTip(
+    (!text.is_empty())
+      .then(|| NSString::from_str(text))
+      .as_deref(),
+  );
+}
+
 /// `base-1`, `base-2` and so on, the first not already taken.
 fn unused_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
   (1..)
@@ -937,21 +1178,22 @@ impl ComposeWindow {
     unsafe { player_view.setControlsStyle(AVPlayerViewControlsStyle::None) };
     player_view
       .widthAnchor()
-      .constraintEqualToConstant(PLAYER_SIZE.0)
+      .constraintGreaterThanOrEqualToConstant(PLAYER_SIZE.0)
       .setActive(true);
+    let narrowest = player_view
+      .widthAnchor()
+      .constraintEqualToConstant(PLAYER_SIZE.0);
+    narrowest.setPriority(250.0);
+    narrowest.setActive(true);
     player_view
       .heightAnchor()
-      .constraintEqualToConstant(PLAYER_SIZE.1)
+      .constraintEqualToAnchor_multiplier(&player_view.widthAnchor(), PLAYER_SIZE.1 / PLAYER_SIZE.0)
       .setActive(true);
 
-    let played = NSProgressIndicator::new(mtm);
-    played.setStyle(NSProgressIndicatorStyle::Bar);
-    played.setIndeterminate(false);
-    played.setMinValue(0.0);
-    played.setMaxValue(1.0);
+    let played = PlayBar::new(mtm);
     played
-      .widthAnchor()
-      .constraintEqualToConstant(PLAYER_SIZE.0)
+      .heightAnchor()
+      .constraintEqualToConstant(PLAY_BAR_HEIGHT)
       .setActive(true);
 
     let range = SliceTrack::new(mtm);
@@ -974,14 +1216,10 @@ impl ComposeWindow {
       }));
     }
     range
-      .widthAnchor()
-      .constraintEqualToConstant(PLAYER_SIZE.0)
-      .setActive(true);
-    range
       .heightAnchor()
       .constraintEqualToConstant(RANGE_HEIGHT)
       .setActive(true);
-    let range_label = label(mtm, "");
+    let range_label = changing_label(mtm);
 
     let slice_table = ListTable::new(
       mtm,
@@ -994,21 +1232,16 @@ impl ComposeWindow {
       ],
     );
     let play_table = ListTable::new(mtm, Kind::Plays, &[("Slice", 150.0), ("Length", 60.0)]);
-    let plays_label = label(mtm, "");
+    let plays_label = changing_label(mtm);
     let slices_column = column(
       mtm,
       &[
         view(&label(mtm, "Slices")),
-        view(&ListTable::scrolled(&slice_table, mtm, LIST_SIZES.0)),
+        view(&ListTable::scrolled(&slice_table, mtm, LIST_SIZES.0).0),
       ],
     );
-    let plays_column = column(
-      mtm,
-      &[
-        view(&plays_label),
-        view(&ListTable::scrolled(&play_table, mtm, LIST_SIZES.1)),
-      ],
-    );
+    let (plays_scroll, plays_width) = ListTable::scrolled(&play_table, mtm, LIST_SIZES.1);
+    let plays_column = column(mtm, &[view(&plays_label), view(&plays_scroll)]);
 
     let output_list = popup(mtm, &[], 0);
     let new_output = button(mtm, "New Output", &target, sel!(newOutput:));
@@ -1044,9 +1277,20 @@ impl ComposeWindow {
 
     let play_button = button(mtm, "Play Output", &target, sel!(play:));
     let render_button = button(mtm, "Render", &target, sel!(render:));
-    let summary = label(mtm, "");
+    let summary = changing_label(mtm);
     summary.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
-    let status = label(mtm, "");
+    let status = changing_label(mtm);
+
+    let format_row = row(
+      mtm,
+      &[
+        view(&format),
+        view(&width),
+        view(&fps),
+        view(&dissolve),
+        view(&detail),
+      ],
+    );
 
     let rows = [
       row(mtm, &[view(&label(mtm, "Recording")), view(&recordings)]),
@@ -1066,16 +1310,7 @@ impl ComposeWindow {
         ],
       ),
       row(mtm, &[slices_column, plays_column]),
-      row(
-        mtm,
-        &[
-          view(&format),
-          view(&width),
-          view(&fps),
-          view(&dissolve),
-          view(&detail),
-        ],
-      ),
+      format_row.clone(),
       row(
         mtm,
         &[view(&play_button), view(&render_button), view(&summary)],
@@ -1086,6 +1321,23 @@ impl ComposeWindow {
     stack.setOrientation(NSUserInterfaceLayoutOrientation::Vertical);
     stack.setAlignment(NSLayoutAttribute::Leading);
     stack.setSpacing(12.0);
+    let player_width = player_view.widthAnchor();
+    player_width
+      .constraintGreaterThanOrEqualToAnchor(&format_row.widthAnchor())
+      .setActive(true);
+    played
+      .widthAnchor()
+      .constraintEqualToAnchor(&player_width)
+      .setActive(true);
+    range
+      .widthAnchor()
+      .constraintEqualToAnchor(&player_width)
+      .setActive(true);
+    plays_width.setActive(false);
+    plays_scroll
+      .trailingAnchor()
+      .constraintEqualToAnchor(&player_view.trailingAnchor())
+      .setActive(true);
     stack.setEdgeInsets(NSEdgeInsets {
       top: 20.0,
       left: 20.0,
@@ -1214,8 +1466,8 @@ impl ComposeWindow {
   /// collects estimates.
   pub fn tick(&mut self, mtm: MainThreadMarker) {
     if !self.is_visible() {
-      if let Some((player, _)) = self.loaded.as_ref().and_then(|l| l.player.as_ref()) {
-        unsafe { player.pause() };
+      if let Some(p) = self.loaded.as_ref().and_then(|l| l.player.as_ref()) {
+        unsafe { p.player.pause() };
       }
       return;
     }
@@ -1244,7 +1496,7 @@ impl ComposeWindow {
   }
 
   fn say(&self, text: &str) {
-    set(&self.status, text);
+    set_changing(&self.status, text);
   }
 
   fn load_if_chosen(&mut self, mtm: MainThreadMarker) {
@@ -1253,9 +1505,7 @@ impl ComposeWindow {
       return;
     }
     self.choice = Some(choice);
-    if let Some((player, _)) = self.loaded.take().and_then(|l| l.player) {
-      unsafe { player.pause() };
-    }
+    self.loaded = None;
     unsafe { self.player_view.setPlayer(None) };
     self.mode = Mode::Range;
     self.select_slice(None);
@@ -1311,7 +1561,7 @@ impl ComposeWindow {
       scrub.attach(&self.window);
     }
     self.duration.set(l.length);
-    l.player = Some((player.clone(), Seeker::new(player)));
+    l.player = Some(Playing::new(player, &self.played));
     self.say("");
   }
 
@@ -1366,7 +1616,7 @@ impl ComposeWindow {
           .unwrap_or_default();
         Band {
           name: name.clone(),
-          range: l.to_fraction(s.from)..l.to_fraction(s.to),
+          range: l.to_fractions(s.from..s.to),
           used: output.is_none_or(|o| o.slices.is_empty()) || !order.is_empty(),
           order,
         }
@@ -1472,8 +1722,8 @@ impl ComposeWindow {
     match e {
       TrackEvent::Select(name) => self.select_slice(name),
       TrackEvent::Seek(f) => {
-        if let Some((player, _)) = &l.player {
-          seek(player, f * l.length);
+        if let Some(p) = &l.player {
+          seek(&p.player, f * l.length);
         }
         self.reseek = false;
       }
@@ -1482,7 +1732,7 @@ impl ComposeWindow {
         if to - from < 0.05 {
           return self.say("That slice is too short. Drag further across the track.");
         }
-        let name = unused_name("slice", |n| slices.slices.contains_key(n));
+        let name = slices.new_slice_name();
         slices.slices.insert(name.clone(), Slice { from, to });
         let output = self.selected_output_name();
         if self.commit(slices) {
@@ -1623,7 +1873,7 @@ impl ComposeWindow {
     let Some(l) = &self.loaded else {
       self.slice_table.set_rows(Vec::new(), Vec::new());
       self.play_table.set_rows(Vec::new(), Vec::new());
-      set(&self.plays_label, "Plays");
+      set_changing(&self.plays_label, "Plays");
       return;
     };
     let secs = |v: f64| format!("{v:.1}s");
@@ -1647,7 +1897,7 @@ impl ComposeWindow {
       }
       Some(o) => format!("{} plays, in order", o.name),
     };
-    set(&self.plays_label, &text);
+    set_changing(&self.plays_label, &text);
   }
 
   fn remove_slice(&mut self, name: &str) {
@@ -1688,7 +1938,10 @@ impl ComposeWindow {
   /// A newly chosen output fills the controls. Otherwise the controls edit the chosen output.
   fn sync_output(&mut self) {
     let Some(i) = self.selected_output() else {
-      set(&self.summary, "");
+      set_changing(&self.summary, "");
+      if !string(&self.output_name).is_empty() {
+        set(&self.output_name, "");
+      }
       return;
     };
     let index = Some(i as isize);
@@ -1757,7 +2010,7 @@ impl ComposeWindow {
     let output = &l.slices.outputs[i];
     let length = l.duration(output);
     let text = format!("{} plays for {length:.1}s", output.file_name());
-    set(&self.summary, &text);
+    set_changing(&self.summary, &text);
     self.estimate_key = Some(EstimateKey {
       output: output.clone(),
       windows: l.windows(output),
@@ -1806,17 +2059,37 @@ impl ComposeWindow {
         l.timeline.src_time_at(to)
       ),
       _ => format!(
-        "Whole recording, {:.1}s output. Drag across the track to make a slice.",
+        "Whole recording, {:.1}s output. Drag across the empty lane to make a slice.",
         l.length
       ),
     };
-    set(&self.range_label, &text);
-    let Some((player, seeker)) = &mut l.player else {
+    set_changing(&self.range_label, &text);
+    let Some(p) = &l.player else {
       return;
     };
+    let player = &p.player;
+    let mut seeker = p.seeker.borrow_mut();
     let now = unsafe { player.currentTime().seconds() };
+    let held = self.played.held();
+    let dropped = self.played.take_dropped();
     match &mut self.mode {
       Mode::Output { windows, i, jumped } => {
+        self.played.set_playing(windows, *i);
+        if let Some(f) = held.or(dropped) {
+          let (at, t) = playhead::locate(windows, f);
+          *i = at;
+          *jumped = Instant::now();
+          self.played.set_playing(windows, at);
+          if held.is_some() {
+            unsafe { player.pause() };
+            seeker.aim(t);
+            return;
+          }
+          seeker.release();
+          seek(player, t);
+          unsafe { player.setRate(1.0) };
+          return;
+        }
         seeker.release();
         let settled = jumped.elapsed() >= Duration::from_millis(150);
         let off = *i >= windows.len() || now >= windows[*i].end || now < windows[*i].start - 0.05;
@@ -1830,13 +2103,8 @@ impl ComposeWindow {
           *jumped = Instant::now();
         }
         unsafe { player.setRate(1.0) };
-        let total: f64 = windows.iter().map(|w| w.end - w.start).sum();
-        let i = (*i).min(windows.len() - 1);
-        let done: f64 = windows[..i].iter().map(|w| w.end - w.start).sum::<f64>()
-          + (now - windows[i].start).clamp(0.0, windows[i].end - windows[i].start);
-        self
-          .played
-          .setDoubleValue((done / total.max(1e-9)).clamp(0.0, 1.0));
+        self.played.set_playing(windows, *i);
+        self.played.follow(now);
       }
       Mode::Range => match dragged {
         Some((fraction, _)) => {
@@ -1846,18 +2114,22 @@ impl ComposeWindow {
           self.reseek = true;
         }
         None => {
+          let window = [from..to];
+          self.played.set_playing(&window, 0);
+          if let Some(f) = held {
+            unsafe { player.pause() };
+            seeker.aim(playhead::locate(&window, f).1);
+            return;
+          }
           seeker.release();
-          if self.reseek || now >= to || now < from - 0.05 {
+          if let Some(f) = dropped {
+            seek(player, playhead::locate(&window, f).1);
+          } else if self.reseek || now >= to || now < from - 0.05 {
             seek(player, from);
           }
           self.reseek = false;
           unsafe { player.setRate(1.0) };
-          let played = if to > from {
-            (now - from) / (to - from)
-          } else {
-            0.0
-          };
-          self.played.setDoubleValue(played.clamp(0.0, 1.0));
+          self.played.follow(now);
         }
       },
     }
@@ -1881,7 +2153,7 @@ impl ComposeWindow {
         key.output.file_name(),
         megabytes(bytes)
       );
-      set(&self.summary, &text);
+      set_changing(&self.summary, &text);
       self.estimated = Some(key.clone());
       return;
     }

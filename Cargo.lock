@@ -593,6 +593,7 @@ dependencies = [
 name = "fastflow_daemon"
 version = "0.2.0"
 dependencies = [
+ "fastflow_core",
  "fibre",
  "libc",
  "serde",

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use fastflow_core::camera::{self, CameraTrack, Geometry};
+use fastflow_core::cancel::Cancel;
 use fastflow_core::config::Config;
 use fastflow_core::geom::Rect;
 use fastflow_core::markers::Markers;
@@ -19,7 +20,7 @@ use crate::export::{self, ExportSpec};
 use crate::ffmpeg::{Decode, Encoding, FfmpegSink, FfmpegSource};
 use crate::focus::{FocusBlur, FocusMask, FocusSettings};
 use crate::overlay::{self, Letterbox};
-use crate::{Frame, FrameSink};
+use crate::{CancelSink, Frame, FrameSink};
 
 type Draw<'a> = Box<dyn FnMut(&mut Frame, f64, f64) -> crate::Result<()> + 'a>;
 
@@ -73,20 +74,29 @@ pub fn proxy_size(surface_px: [u32; 2]) -> (u32, u32) {
   (PROXY_WIDTH, h.max(2))
 }
 
-/// Writes a proxy next to each raw segment. Returns the first.
-pub fn make_proxy(dir: &Path) -> Result<PathBuf, String> {
+/// Writes a proxy next to each raw segment. Returns the first. A proxy is written under a
+/// temporary name and renamed when complete, because a proxy file that exists is taken as done.
+pub fn make_proxy(dir: &Path, cancel: &Cancel) -> Result<PathBuf, String> {
   let meta: Meta = read_json(&dir.join("meta.json"))?;
   if meta.segments.is_empty() {
     return Err("meta.json lists no segments".into());
   }
   for (i, segment) in meta.segments.iter().enumerate() {
-    crate::ffmpeg::transcode_proxy(
+    let out = dir.join(proxy_file(i));
+    let partial = out.with_extension("tmp.mp4");
+    let written = crate::ffmpeg::transcode_proxy(
       &dir.join(&segment.file),
-      &dir.join(proxy_file(i)),
+      &partial,
       proxy_size(segment.surface_px),
       PREVIEW_FPS,
+      cancel,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| e.to_string())
+    .and_then(|()| fs::rename(&partial, &out).map_err(|e| format!("{}: {e}", out.display())));
+    if let Err(e) = written {
+      let _ = fs::remove_file(&partial);
+      return Err(e);
+    }
   }
   Ok(dir.join(PROXY_FILE))
 }
@@ -316,14 +326,14 @@ pub fn duration(dir: &Path) -> Result<f64, String> {
   })
 }
 
-/// `slices.toml` or the implicit single output when there is none. Files from before outputs
-/// could play the whole recording are migrated in memory. Always validated.
+/// `slices.toml`. Without one, the whole-recording slice and the `render` output that plays it.
+/// Older files are migrated in memory. Always validated.
 pub fn load_slices(dir: &Path) -> Result<Slices, String> {
   let duration = duration(dir)?;
   let path = dir.join(SLICES_FILE);
   let mut slices: Slices = match fs::read_to_string(&path) {
     Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?,
-    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Slices::implicit(),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Slices::implicit(duration),
     Err(e) => return Err(format!("{}: {e}", path.display())),
   };
   slices.migrate(duration);
@@ -388,11 +398,25 @@ struct Pass<'a> {
 }
 
 /// Renders `job.dir` to `job.out`. `log` receives the summary lines, `progress` frames done and
-/// the total.
+/// the total. A cancelled render leaves no output file.
 pub fn run(
   job: &RenderJob,
   log: &mut dyn FnMut(String),
   progress: &mut dyn FnMut(u64, u64),
+  cancel: &Cancel,
+) -> Result<Report, String> {
+  let result = run_uncancelled(job, log, progress, cancel);
+  if result.is_err() && cancel.is_cancelled() {
+    let _ = fs::remove_file(&job.out);
+  }
+  result
+}
+
+fn run_uncancelled(
+  job: &RenderJob,
+  log: &mut dyn FnMut(String),
+  progress: &mut dyn FnMut(u64, u64),
+  cancel: &Cancel,
 ) -> Result<Report, String> {
   let started = Instant::now();
   let plan = plan(&job.dir, log)?;
@@ -432,7 +456,7 @@ pub fn run(
     chapters: !animation,
   };
   if !animation {
-    let frames = render_plan(&job.dir, &plan, &pass, log, progress)?;
+    let frames = render_plan(&job.dir, &plan, &pass, log, progress, cancel)?;
     return Ok(Report {
       out: job.out.clone(),
       frames,
@@ -441,10 +465,17 @@ pub fn run(
   }
 
   let mut total = 0;
-  let rendered = render_plan(&job.dir, &plan, &pass, log, &mut |done, all| {
-    total = all + all / 9;
-    progress(done, total);
-  });
+  let rendered = render_plan(
+    &job.dir,
+    &plan,
+    &pass,
+    log,
+    &mut |done, all| {
+      total = all + all / 9;
+      progress(done, total);
+    },
+    cancel,
+  );
   let frames = match rendered {
     Ok(f) => f,
     Err(e) => {
@@ -467,9 +498,11 @@ pub fn run(
     },
     out: job.out.clone(),
   };
-  let exported = export::export(&spec, &mut |p| {
-    progress(frames + ((total - frames) as f64 * p) as u64, total)
-  });
+  let exported = export::export(
+    &spec,
+    &mut |p| progress(frames + ((total - frames) as f64 * p) as u64, total),
+    cancel,
+  );
   let _ = fs::remove_file(&intermediate);
   exported.map_err(|e| e.to_string())?;
   Ok(Report {
@@ -485,6 +518,7 @@ fn render_plan(
   pass: &Pass,
   log: &mut dyn FnMut(String),
   progress: &mut dyn FnMut(u64, u64),
+  cancel: &Cancel,
 ) -> Result<u64, String> {
   let Plan {
     cfg,
@@ -651,9 +685,13 @@ fn render_plan(
     )?;
     Some(chapters_file.as_path())
   };
-  let mut sink = Box::new(
-    FfmpegSink::create(out, size, pass.fps, chapters, pass.encoding).map_err(|e| e.to_string())?,
-  );
+  let mut sink = Box::new(CancelSink::new(
+    Box::new(
+      FfmpegSink::create(out, size, pass.fps, chapters, pass.encoding)
+        .map_err(|e| e.to_string())?,
+    ),
+    cancel.clone(),
+  ));
 
   let rendered = compositor::render_projection(
     &mut segments,
@@ -699,6 +737,7 @@ pub fn make_scrub(
   dir: &Path,
   log: &mut dyn FnMut(String),
   progress: &mut dyn FnMut(u64, u64),
+  cancel: &Cancel,
 ) -> Result<PathBuf, String> {
   let plan = plan(dir, log)?;
   let out = dir.join(SCRUB_FILE);
@@ -714,7 +753,7 @@ pub fn make_scrub(
     encoding: Encoding::Scrub,
     chapters: false,
   };
-  if let Err(e) = render_plan(dir, &plan, &pass, log, progress) {
+  if let Err(e) = render_plan(dir, &plan, &pass, log, progress, cancel) {
     let _ = fs::remove_file(&partial);
     return Err(e);
   }
@@ -728,16 +767,17 @@ pub fn prepare(
   dir: &Path,
   log: &mut dyn FnMut(String),
   progress: &mut dyn FnMut(u64, u64),
+  cancel: &Cancel,
 ) -> Result<PathBuf, String> {
   let meta: Meta = read_json(&dir.join("meta.json"))?;
   if !(0..meta.segments.len()).all(|i| dir.join(proxy_file(i)).is_file()) {
-    let p = make_proxy(dir)?;
+    let p = make_proxy(dir, cancel)?;
     log(format!("proxy: {}", p.display()));
   }
   if scrub_is_current(dir) {
     return Ok(dir.join(SCRUB_FILE));
   }
-  make_scrub(dir, log, progress)
+  make_scrub(dir, log, progress, cancel)
 }
 
 fn summarize(timeline: &Timeline, duration: f64, events: usize, log: &mut dyn FnMut(String)) {

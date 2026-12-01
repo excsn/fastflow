@@ -27,6 +27,14 @@ pub fn lanes(bands: &[Range<f64>]) -> (Vec<usize>, usize) {
   (lane, ends.len().max(1))
 }
 
+/// Lanes for the track: those `lanes` gives plus an empty one below them, so a drag can always
+/// make a new slice even when slices cover the whole recording.
+pub fn track_lanes(bands: &[Range<f64>]) -> (Vec<usize>, usize) {
+  let (lane, n) = lanes(bands);
+  let n = if bands.is_empty() { n } else { n + 1 };
+  (lane, n)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
   Empty,
@@ -151,6 +159,21 @@ mod tests {
       height: 40.0,
       lanes,
     }
+  }
+
+  #[test]
+  fn the_track_keeps_an_empty_lane_below_the_bands() {
+    assert_eq!(track_lanes(&[]), (vec![], 1));
+    assert_eq!(track_lanes(&[0.0..1.0]), (vec![0], 2));
+    assert_eq!(track_lanes(&[0.0..1.0, 0.2..0.4]), (vec![0, 1], 3));
+    let l = Layout {
+      x0: 0.0,
+      width: 1000.0,
+      height: 40.0,
+      lanes: track_lanes(&[0.0..1.0]).1,
+    };
+    assert_eq!(l.hit(&[0.0..1.0], &[0], None, 500.0, 5.0), Hit::Empty);
+    assert_eq!(l.hit(&[0.0..1.0], &[0], None, 500.0, 30.0), Hit::Body(0));
   }
 
   #[test]
