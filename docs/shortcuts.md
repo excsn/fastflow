@@ -84,11 +84,13 @@ The menu bar's Render Queue submenu lists the running job and the queued ones. C
 
 ## MCP server
 
-`fastflow mcp` serves fastflow to an AI agent over the Model Context Protocol. Register it with the agent's client, for example in Claude Code:
+`fastflow mcp` serves fastflow to an AI agent over the Model Context Protocol. Register the app's own binary with the agent's client, so the server always matches the installed app. For example in Claude Code, for every project:
 
 ```sh
-claude mcp add fastflow -- fastflow mcp
+claude mcp add -s user fastflow -- /Applications/fastflow.app/Contents/MacOS/fastflow mcp
 ```
+
+A `fastflow` command on `PATH` from an older install or `cargo install` can lack `mcp`. The server then fails to start.
 
 | tool | does |
 |---|---|
