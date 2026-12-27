@@ -43,3 +43,4 @@ winit = "0.30"
 
 [profile.release]
 debug = true
+trim-paths = "object"
